@@ -44,6 +44,14 @@ func TestCrypto(t *testing.T) {
 	if string(decompressed) != string(data) {
 		t.Fatalf("decompressed data mismatch: got %q, want %q", decompressed, data)
 	}
+
+	roundTrip, err := xutil.GzipDecompress(gz)
+	if err != nil {
+		t.Fatalf("GzipDecompress error: %v", err)
+	}
+	if !bytes.Equal(roundTrip, data) {
+		t.Fatalf("GzipDecompress mismatch: got %q, want %q", roundTrip, data)
+	}
 }
 
 func TestEscapeXML(t *testing.T) {

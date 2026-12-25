@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -38,8 +39,8 @@ func (s *Service) handleInRelease(ctx context.Context, w http.ResponseWriter, r 
 		return nil
 	}
 
-	res, err, _ := s.sf.Do(fmt.Sprintf("apt:%s:%s:%s", variant, owner, repo), func() (any, error) {
-		return s.generateReleaseContent(ctx, rInfo)
+	res, err := s.doSingleflight(ctx, fmt.Sprintf("apt:%s:%s:%s", variant, owner, repo), func(buildCtx context.Context) (any, error) {
+		return s.generateReleaseContent(buildCtx, rInfo)
 	})
 	if err != nil {
 		return err
@@ -88,8 +89,8 @@ func (s *Service) handleRelease(ctx context.Context, w http.ResponseWriter, r *h
 		return nil
 	}
 
-	res, err, _ := s.sf.Do(fmt.Sprintf("apt:%s:%s:%s", variant, owner, repo), func() (any, error) {
-		return s.generateReleaseContent(ctx, rInfo)
+	res, err := s.doSingleflight(ctx, fmt.Sprintf("apt:%s:%s:%s", variant, owner, repo), func(buildCtx context.Context) (any, error) {
+		return s.generateReleaseContent(buildCtx, rInfo)
 	})
 	if err != nil {
 		return err
@@ -132,8 +133,8 @@ func (s *Service) handleReleaseGpg(ctx context.Context, w http.ResponseWriter, r
 	if foundRel {
 		releaseContent = string(cachedRel.Body)
 	} else {
-		res, err, _ := s.sf.Do(fmt.Sprintf("apt:%s:%s:%s", variant, owner, repo), func() (any, error) {
-			return s.generateReleaseContent(ctx, rInfo)
+		res, err := s.doSingleflight(ctx, fmt.Sprintf("apt:%s:%s:%s", variant, owner, repo), func(buildCtx context.Context) (any, error) {
+			return s.generateReleaseContent(buildCtx, rInfo)
 		})
 		if err != nil {
 			return err
@@ -210,8 +211,8 @@ func (s *Service) servePackagesFromBlob(ctx context.Context, w http.ResponseWrit
 	if foundRel {
 		releaseContent = string(cachedRel.Body)
 	} else {
-		res, err, _ := s.sf.Do(fmt.Sprintf("apt:%s:%s:%s", variant, owner, repo), func() (any, error) {
-			return s.generateReleaseContent(ctx, rInfo)
+		res, err := s.doSingleflight(ctx, fmt.Sprintf("apt:%s:%s:%s", variant, owner, repo), func(buildCtx context.Context) (any, error) {
+			return s.generateReleaseContent(buildCtx, rInfo)
 		})
 		if err != nil {
 			w.Header().Set("Content-Type", contentType)
@@ -244,8 +245,8 @@ func (s *Service) servePackagesFromBlob(ctx context.Context, w http.ResponseWrit
 
 	data, found := findAndFetch(releaseContent)
 	if !found && !refreshed {
-		res, err, _ := s.sf.Do(fmt.Sprintf("apt:%s:%s:%s", variant, owner, repo), func() (any, error) {
-			return s.generateReleaseContent(ctx, rInfo)
+		res, err := s.doSingleflight(ctx, fmt.Sprintf("apt:%s:%s:%s", variant, owner, repo), func(buildCtx context.Context) (any, error) {
+			return s.generateReleaseContent(buildCtx, rInfo)
 		})
 		if err == nil {
 			releaseContent = res.(string)
@@ -332,13 +333,18 @@ func (s *Service) writeAptPackagesBlobs(ctx context.Context, owner, repo, varian
 }
 
 func (s *Service) generateReleaseContent(ctx context.Context, rInfo route.RouteInfo) (string, error) {
-	owner, repo, component, variant := rInfo.Owner, rInfo.Repo, rInfo.Component, rInfo.ReleaseVariant
+	owner, repo, variant := rInfo.Owner, rInfo.Repo, rInfo.ReleaseVariant
 	includePrerelease := variant == "prerelease"
 
 	releases, err := s.github.GetAllReleases(ctx, owner, repo, includePrerelease)
 	if err != nil {
 		return "", err
 	}
+	return s.generateReleaseContentFromReleases(ctx, rInfo, releases)
+}
+
+func (s *Service) generateReleaseContentFromReleases(ctx context.Context, rInfo route.RouteInfo, releases []github.GitHubRelease) (string, error) {
+	owner, repo, component, variant := rInfo.Owner, rInfo.Repo, rInfo.Component, rInfo.ReleaseVariant
 	if len(releases) == 0 {
 		return "", fmt.Errorf("no releases found for %s/%s", owner, repo)
 	}
@@ -358,7 +364,7 @@ func (s *Service) generateReleaseContent(ctx context.Context, rInfo route.RouteI
 			continue
 		}
 
-		entries := s.buildDebPackageEntries(ctx, archAssets)
+		entries := s.buildDebPackageEntries(ctx, owner, repo, archAssets)
 		content := apt.GeneratePackagesFile(entries)
 		packagesContentByArch[arch] = content
 
@@ -418,7 +424,7 @@ func (s *Service) generateReleaseContent(ctx context.Context, rInfo route.RouteI
 	return releaseContent, nil
 }
 
-func (s *Service) buildDebPackageEntries(ctx context.Context, assets []github.GitHubAsset) []apt.PackageEntry {
+func (s *Service) buildDebPackageEntries(ctx context.Context, owner, repo string, assets []github.GitHubAsset) []apt.PackageEntry {
 	sem := make(chan struct{}, 30)
 	var wg sync.WaitGroup
 	results := make([]*apt.PackageEntry, len(assets))
@@ -430,8 +436,25 @@ func (s *Service) buildDebPackageEntries(ctx context.Context, assets []github.Gi
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
+			sha := strings.TrimPrefix(a.Digest, "sha256:")
+			cacheKey := store.DebEntryKey(owner, repo, sha, a.Name)
+			if cachedEntry, found, _ := s.store.Get(ctx, cacheKey); found {
+				var entry apt.PackageEntry
+				if err := json.Unmarshal(cachedEntry.Body, &entry); err == nil {
+					results[idx] = &entry
+					return
+				}
+			}
+
 			entry, err := s.fetchAndBuildDebEntry(ctx, a)
 			if err == nil && entry != nil {
+				if entryBytes, mErr := json.Marshal(entry); mErr == nil {
+					_ = s.store.Put(ctx, cacheKey, store.Entry{
+						Body:        entryBytes,
+						ContentType: "application/json",
+						ExpiresAt:   time.Now().Add(s.entryTTL()),
+					})
+				}
 				results[idx] = entry
 			}
 		}(i, asset)
@@ -558,12 +581,12 @@ func (s *Service) triggerAptRefresh(rInfo route.RouteInfo) {
 			return nil, nil
 		}
 
-		_, err, _ = s.sf.Do(fmt.Sprintf("apt:%s:%s:%s", variant, owner, repo), func() (any, error) {
-			relContent, err := s.generateReleaseContent(ctx, rInfo)
+		_, err = s.doSingleflight(ctx, fmt.Sprintf("apt:%s:%s:%s", variant, owner, repo), func(buildCtx context.Context) (any, error) {
+			relContent, err := s.generateReleaseContentFromReleases(buildCtx, rInfo, releases)
 			if err != nil {
 				return nil, err
 			}
-			_ = s.store.Put(ctx, store.ReleaseKey(variant, owner, repo), store.Entry{
+			_ = s.store.Put(buildCtx, store.ReleaseKey(variant, owner, repo), store.Entry{
 				Body:        []byte(relContent),
 				ContentType: "text/plain",
 				ExpiresAt:   time.Now().Add(s.cacheTTL),
@@ -573,7 +596,7 @@ func (s *Service) triggerAptRefresh(rInfo route.RouteInfo) {
 				if err != nil {
 					log.Printf("apt refresh %s/%s[%s]: InRelease signing failed: %v", owner, repo, variant, err)
 				} else {
-					_ = s.store.Put(ctx, store.InReleaseKey(variant, owner, repo), store.Entry{
+					_ = s.store.Put(buildCtx, store.InReleaseKey(variant, owner, repo), store.Entry{
 						Body:        []byte(inRelease),
 						ContentType: "text/plain",
 						ExpiresAt:   time.Now().Add(s.cacheTTL),
@@ -583,7 +606,7 @@ func (s *Service) triggerAptRefresh(rInfo route.RouteInfo) {
 				if err != nil {
 					log.Printf("apt refresh %s/%s[%s]: Release.gpg signing failed: %v", owner, repo, variant, err)
 				} else {
-					_ = s.store.Put(ctx, store.ReleaseGpgKey(variant, owner, repo), store.Entry{
+					_ = s.store.Put(buildCtx, store.ReleaseGpgKey(variant, owner, repo), store.Entry{
 						Body:        []byte(relGpg),
 						ContentType: "application/pgp-signature",
 						ExpiresAt:   time.Now().Add(s.cacheTTL),

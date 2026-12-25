@@ -137,6 +137,7 @@ For production, a hardened systemd unit is provided in [`examples/gore.service`]
 | `GITHUB_TOKEN` | GitHub PAT for higher API rate limits (5,000 req/hr) and private repo access |
 | `CACHE_TTL` | Cache TTL in seconds for content (default: `86400`) |
 | `CACHE_DIR` | Directory for content-addressed blob storage (default: `${XDG_CACHE_HOME:-~/.cache}/gore`) |
+| `MAX_RELEASES` | Maximum number of eligible releases to include per repository (default: `100`, `0` = unlimited) |
 | `MAX_CONCURRENCY` | Maximum concurrent goroutines for GitHub API asset requests (default: `30`) |
 
 ## About

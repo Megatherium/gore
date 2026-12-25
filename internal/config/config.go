@@ -7,6 +7,9 @@ import (
 	"time"
 )
 
+// DefaultMaxReleases is the default cap on eligible releases fetched per repository.
+const DefaultMaxReleases = 100
+
 // Config holds runtime configuration settings.
 type Config struct {
 	Port          string
@@ -17,6 +20,7 @@ type Config struct {
 	GitHubToken   string
 	CacheTTL      time.Duration
 	CacheDir      string
+	MaxReleases   int
 }
 
 // Load loads configuration from environment variables with sensible defaults.
@@ -35,6 +39,13 @@ func Load() *Config {
 	if ttlStr := os.Getenv("CACHE_TTL"); ttlStr != "" {
 		if val, err := strconv.Atoi(ttlStr); err == nil && val > 0 {
 			cacheTTLSeconds = val
+		}
+	}
+
+	maxReleases := DefaultMaxReleases
+	if maxStr := os.Getenv("MAX_RELEASES"); maxStr != "" {
+		if val, err := strconv.Atoi(maxStr); err == nil && val >= 0 {
+			maxReleases = val
 		}
 	}
 
@@ -58,5 +69,6 @@ func Load() *Config {
 		GitHubToken:   os.Getenv("GITHUB_TOKEN"),
 		CacheTTL:      time.Duration(cacheTTLSeconds) * time.Second,
 		CacheDir:      cacheDir,
+		MaxReleases:   maxReleases,
 	}
 }

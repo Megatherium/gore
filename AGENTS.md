@@ -102,10 +102,12 @@ internal/
 - RPM: Uses Fedora's `unique_md_filenames` convention — `repomd.xml` references `repodata/{sha256}-primary.xml.gz`. Blobs are stored under `rpm/blob/{variant}/{owner}/{repo}/{sha256}`.
 - Legacy URLs (e.g. `binary-{arch}/Packages[.gz]`) parse the current Release file to extract the current SHA256 and serve the corresponding immutable blob, avoiding race conditions during refreshes.
 
-**Deterministic RPM Error Handling & Range Ladder:**
-- RPM headers are initially fetched with a 256KB Range request. If truncated (`ErrRpmHeaderTruncated`), the request retries with 1MB, 4MB, and 16MB ranges; a header still exceeding the ladder aborts the snapshot with `IncompleteSnapshotError` (never silently dropped).
+**Deterministic RPM Error Handling & Tail-Range Fetching:**
+- RPM headers are initially fetched with a 256KB Range request. If truncated (`ErrRpmHeaderTruncated`), the client fetches only the missing tail bytes up to the reported `Required` offset (capped at 16MB), stripping `Authorization` when reusing a redirected CDN URL and falling back to the original asset URL on failure.
 - If a package header cannot be fetched due to transient network failures, it retries with exponential backoff (250ms base, 3 attempts). If still failing, the snapshot aborts with `IncompleteSnapshotError` (HTTP 503 + `Retry-After: 5`). gore **never silently drops a package** due to fetch failures, preventing corrupt or incomplete repository states.
-- Successfully parsed headers are cached under `rpm/entry/{owner}/{repo}/{sha256}/{filename}` so retries do not repeat work.
+- Successfully parsed immutable headers are cached in memory and persisted on disk under `CACHE_DIR/entries` (`rpm/entry/{owner}/{repo}/{sha256}/{filename}` and `deb/entry/{owner}/{repo}/{sha256}/{filename}`) with automatic disk retention pruning.
+- Only gzipped RPM metadata blobs (`*.xml.gz`) referenced by `repomd.xml` are stored in memory and on disk; uncompressed `*.xml` requests decompress on demand.
+- Snapshot builds run under a detached `singleflight` context so client disconnects do not abort shared in-flight rebuilds.
 
 **Private Repository Support:**
 - Detects repository privacy via HEAD request.
@@ -127,6 +129,7 @@ All cache keys include the release variant for proper isolation:
 | RPM Snapshot (repomd.xml + signature + release IDs hash, one entry) | `rpm/snapshot/{variant}/{owner}/{repo}` |
 | RPM Blob (content-addressed) | `rpm/blob/{variant}/{owner}/{repo}/{sha256}` |
 | RPM Package Entry (parsed header, keyed by asset digest) | `rpm/entry/{owner}/{repo}/{sha256}/{filename}` |
+| DEB Package Entry (parsed control data, keyed by asset digest) | `deb/entry/{owner}/{repo}/{sha256}/{filename}` |
 
 ## Environment Variables
 
@@ -138,7 +141,8 @@ All cache keys include the release variant for proper isolation:
 | `GPG_PASSPHRASE` | *empty* | Passphrase for encrypted GPG private keys |
 | `GPG_PUBLIC_KEY` | *empty* | Optional override for public key (extracted from private key if omitted) |
 | `CACHE_TTL` | `86400` | Cache TTL in seconds for repository content (24 hours) |
-| `CACHE_DIR` | `${XDG_CACHE_HOME:-~/.cache}/gore` | Directory for persisting immutable blobs to disk |
+| `CACHE_DIR` | `${XDG_CACHE_HOME:-~/.cache}/gore` | Directory for persisting immutable blobs and parsed package entries to disk |
+| `MAX_RELEASES` | `100` | Maximum number of eligible releases to include per repository (`0` = unlimited up to 5,000) |
 | `MAX_CONCURRENCY` | `30` | Maximum concurrent goroutines for GitHub API asset requests |
 
 ## Testing

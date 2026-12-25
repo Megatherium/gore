@@ -40,4 +40,11 @@ func TestFindRepomdLocationHash(t *testing.T) {
 			t.Errorf("findRepomdLocationHash(%q, gz=%v) = %q, want %q", c.kind, c.gz, got, c.want)
 		}
 	}
+
+	if got := findRepomdOpenChecksum(repomd, "primary"); got != "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff" {
+		t.Errorf("findRepomdOpenChecksum(primary) = %q", got)
+	}
+	if got := findRepomdOpenChecksum(repomd, "other"); got != "" {
+		t.Errorf("findRepomdOpenChecksum(other) = %q, want empty", got)
+	}
 }

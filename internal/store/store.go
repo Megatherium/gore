@@ -119,6 +119,10 @@ func RpmEntryKey(owner, repo, sha256, filename string) string {
 	return fmt.Sprintf("rpm/entry/%s/%s/%s/%s", owner, repo, sha256, filename)
 }
 
+func DebEntryKey(owner, repo, sha256, filename string) string {
+	return fmt.Sprintf("deb/entry/%s/%s/%s/%s", owner, repo, sha256, filename)
+}
+
 func AssetURLKey(variant, owner, repo, releaseHash, filename string) string {
 	return fmt.Sprintf("asset-url/%s/%s/%s/%s/%s", variant, owner, repo, releaseHash, filename)
 }

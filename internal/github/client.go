@@ -6,18 +6,24 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Megatherium/gore/internal/xutil"
 )
 
 const (
-	APIBaseURL = "https://api.github.com"
-	MaxPages   = 50
-	UserAgent  = "gore/1.0"
+	APIBaseURL    = "https://api.github.com"
+	MaxPages      = 50
+	pageBatchSize = 6
+	UserAgent     = "gore/1.0"
 )
+
+var reLastPage = regexp.MustCompile(`<[^>]*[?&]page=(\d+)[^>]*>;\s*rel="last"`)
 
 // GitHubAsset represents a binary asset uploaded to a release.
 type GitHubAsset struct {
@@ -52,9 +58,10 @@ type repoSearchResponse struct {
 
 // Client interacts with GitHub REST API.
 type Client struct {
-	token      string
-	httpClient *http.Client
-	baseURL    string
+	token       string
+	httpClient  *http.Client
+	baseURL     string
+	maxReleases int
 }
 
 // NewClient creates a new GitHub API client.
@@ -72,6 +79,82 @@ func NewClient(token string, httpClient *http.Client) *Client {
 // SetBaseURL overrides the base API URL (useful for mocking).
 func (c *Client) SetBaseURL(url string) {
 	c.baseURL = url
+}
+
+// SetMaxReleases sets the maximum number of eligible releases returned by GetAllReleases.
+// Values <= 0 disable the cap (unlimited up to MaxPages * 100).
+func (c *Client) SetMaxReleases(n int) {
+	if n < 0 {
+		n = 0
+	}
+	c.maxReleases = n
+}
+
+func parseLastPage(linkHeader string) int {
+	if linkHeader == "" {
+		return 0
+	}
+	m := reLastPage.FindStringSubmatch(linkHeader)
+	if len(m) != 2 {
+		return 0
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil || n < 1 {
+		return 0
+	}
+	return n
+}
+
+func filterReleases(pageReleases []GitHubRelease, includePrerelease bool) []GitHubRelease {
+	var filtered []GitHubRelease
+	for _, r := range pageReleases {
+		// Filter 1: Drafts (published_at == nil) are always excluded
+		if r.PublishedAt == nil {
+			continue
+		}
+		// Filter 2: Prereleases unless includePrerelease is true
+		if r.Prerelease && !includePrerelease {
+			continue
+		}
+		filtered = append(filtered, r)
+	}
+	return filtered
+}
+
+func (c *Client) fetchReleasesPage(ctx context.Context, owner, repo string, page int) ([]GitHubRelease, int, error) {
+	reqURL := fmt.Sprintf("%s/repos/%s/%s/releases?per_page=100&page=%d", c.baseURL, owner, repo, page)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header = c.Headers("json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, 0, fmt.Errorf("repository %s/%s not found or has no releases", owner, repo)
+		}
+		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+			return nil, 0, fmt.Errorf("GitHub API rate limit exceeded")
+		}
+		return nil, 0, fmt.Errorf("GitHub API error: %s", resp.Status)
+	}
+
+	lastPage := parseLastPage(resp.Header.Get("Link"))
+
+	var pageReleases []GitHubRelease
+	if err := json.NewDecoder(resp.Body).Decode(&pageReleases); err != nil {
+		resp.Body.Close()
+		return nil, 0, fmt.Errorf("failed to decode GitHub releases JSON: %w", err)
+	}
+	resp.Body.Close()
+
+	return pageReleases, lastPage, nil
 }
 
 // Headers returns standard GitHub request headers.
@@ -92,61 +175,96 @@ func (c *Client) Headers(accept string) http.Header {
 }
 
 // GetAllReleases fetches all releases for a repository with pagination, excluding drafts.
+// When the first page includes a Link rel="last" header, subsequent pages are fetched in
+// bounded parallel batches while preserving ascending page order.
 func (c *Client) GetAllReleases(ctx context.Context, owner, repo string, includePrerelease bool) ([]GitHubRelease, error) {
-	var allReleases []GitHubRelease
-	page := 1
+	page1, lastPage, err := c.fetchReleasesPage(ctx, owner, repo, 1)
+	if err != nil {
+		return nil, err
+	}
 
-	for page <= MaxPages {
-		reqURL := fmt.Sprintf("%s/repos/%s/%s/releases?per_page=100&page=%d", c.baseURL, owner, repo, page)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	allReleases := filterReleases(page1, includePrerelease)
+	if c.maxReleases > 0 && len(allReleases) >= c.maxReleases {
+		return allReleases[:c.maxReleases], nil
+	}
+	if len(page1) < 100 {
+		return allReleases, nil
+	}
+
+	// Parallel batch pagination when GitHub supplies rel="last".
+	if lastPage > 1 {
+		if lastPage > MaxPages {
+			lastPage = MaxPages
+		}
+
+		for start := 2; start <= lastPage; start += pageBatchSize {
+			end := start + pageBatchSize - 1
+			if end > lastPage {
+				end = lastPage
+			}
+			count := end - start + 1
+			results := make([][]GitHubRelease, count)
+			errs := make([]error, count)
+
+			batchCtx, cancel := context.WithCancel(ctx)
+			var wg sync.WaitGroup
+			for i := 0; i < count; i++ {
+				page := start + i
+				wg.Add(1)
+				go func(idx, p int) {
+					defer wg.Done()
+					rels, _, fetchErr := c.fetchReleasesPage(batchCtx, owner, repo, p)
+					if fetchErr != nil {
+						errs[idx] = fetchErr
+						cancel()
+						return
+					}
+					results[idx] = rels
+				}(i, page)
+			}
+			wg.Wait()
+			cancel()
+
+			for _, fetchErr := range errs {
+				if fetchErr != nil {
+					return nil, fetchErr
+				}
+			}
+
+			for i := 0; i < count; i++ {
+				pageReleases := results[i]
+				if len(pageReleases) == 0 {
+					return allReleases, nil
+				}
+				allReleases = append(allReleases, filterReleases(pageReleases, includePrerelease)...)
+				if c.maxReleases > 0 && len(allReleases) >= c.maxReleases {
+					return allReleases[:c.maxReleases], nil
+				}
+				if len(pageReleases) < 100 {
+					return allReleases, nil
+				}
+			}
+		}
+
+		return allReleases, nil
+	}
+
+	// Fallback sequential pagination when no Link header is present.
+	for page := 2; page <= MaxPages; page++ {
+		pageReleases, _, err := c.fetchReleasesPage(ctx, owner, repo, page)
 		if err != nil {
 			return nil, err
 		}
-		req.Header = c.Headers("json")
-
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			return nil, err
-		}
-
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusNotFound {
-				return nil, fmt.Errorf("repository %s/%s not found or has no releases", owner, repo)
-			}
-			if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
-				return nil, fmt.Errorf("GitHub API rate limit exceeded")
-			}
-			return nil, fmt.Errorf("GitHub API error: %s", resp.Status)
-		}
-
-		var pageReleases []GitHubRelease
-		if err := json.NewDecoder(resp.Body).Decode(&pageReleases); err != nil {
-			resp.Body.Close()
-			return nil, fmt.Errorf("failed to decode GitHub releases JSON: %w", err)
-		}
-		resp.Body.Close()
-
 		if len(pageReleases) == 0 {
 			break
 		}
-
-		for _, r := range pageReleases {
-			// Filter 1: Drafts (published_at == nil) are always excluded
-			if r.PublishedAt == nil {
-				continue
-			}
-			// Filter 2: Prereleases unless includePrerelease is true
-			if r.Prerelease && !includePrerelease {
-				continue
-			}
-			allReleases = append(allReleases, r)
+		allReleases = append(allReleases, filterReleases(pageReleases, includePrerelease)...)
+		if c.maxReleases > 0 && len(allReleases) >= c.maxReleases {
+			return allReleases[:c.maxReleases], nil
 		}
-
 		if len(pageReleases) < 100 {
 			break
 		}
-		page++
 	}
 
 	return allReleases, nil

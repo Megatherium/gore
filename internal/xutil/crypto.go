@@ -41,3 +41,13 @@ func GzipCompress(data []byte) ([]byte, error) {
 	}
 	return buf.Bytes(), nil
 }
+
+// GzipDecompress decompresses gzip-encoded bytes.
+func GzipDecompress(data []byte) ([]byte, error) {
+	zr, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	return io.ReadAll(zr)
+}

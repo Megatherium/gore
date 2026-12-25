@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -148,6 +149,81 @@ func TestMemoryStore(t *testing.T) {
 		_, ok, _ := s.Get(ctx, relKey)
 		if ok {
 			t.Errorf("expected ReleaseKey to be deleted after ClearRepo")
+		}
+	})
+
+	t.Run("entry disk persistence", func(t *testing.T) {
+		entryDir := t.TempDir()
+		s1, err := store.NewMemoryStore(entryDir)
+		if err != nil {
+			t.Fatalf("NewMemoryStore s1 error: %v", err)
+		}
+		defer s1.Close()
+
+		rpmKey := store.RpmEntryKey("owner", "repo", "abcd1234", "pkg-1.0.x86_64.rpm")
+		debKey := store.DebEntryKey("owner", "repo", "efgh5678", "pkg_1.0_amd64.deb")
+		rpmBody := []byte(`{"filename":"pkg-1.0.x86_64.rpm"}`)
+		debBody := []byte(`{"Filename":"pool/main/p/pkg/pkg_1.0_amd64.deb"}`)
+
+		if err := s1.Put(ctx, rpmKey, store.Entry{Body: rpmBody, ContentType: "application/json", ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+			t.Fatalf("Put rpm entry error: %v", err)
+		}
+		if err := s1.Put(ctx, debKey, store.Entry{Body: debBody, ContentType: "application/json", ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+			t.Fatalf("Put deb entry error: %v", err)
+		}
+
+		s2, err := store.NewMemoryStore(entryDir)
+		if err != nil {
+			t.Fatalf("NewMemoryStore s2 error: %v", err)
+		}
+		defer s2.Close()
+
+		gotRpm, ok, err := s2.Get(ctx, rpmKey)
+		if err != nil || !ok || string(gotRpm.Body) != string(rpmBody) {
+			t.Fatalf("rpm entry restore failed: ok=%v err=%v body=%q", ok, err, gotRpm.Body)
+		}
+		gotDeb, ok, err := s2.Get(ctx, debKey)
+		if err != nil || !ok || string(gotDeb.Body) != string(debBody) {
+			t.Fatalf("deb entry restore failed: ok=%v err=%v body=%q", ok, err, gotDeb.Body)
+		}
+	})
+
+	t.Run("PruneDisk", func(t *testing.T) {
+		pruneDir := t.TempDir()
+		ps, err := store.NewMemoryStore(pruneDir)
+		if err != nil {
+			t.Fatalf("NewMemoryStore prune error: %v", err)
+		}
+		defer ps.Close()
+		ps.SetDiskRetention(2*time.Hour, 24*time.Hour)
+
+		oldBlob := filepath.Join(pruneDir, "blobs", "oldsha")
+		newBlob := filepath.Join(pruneDir, "blobs", "newsha")
+		oldEntry := filepath.Join(pruneDir, "entries", "oldentry.json")
+		newEntry := filepath.Join(pruneDir, "entries", "newentry.json")
+
+		now := time.Now()
+		for _, p := range []string{oldBlob, newBlob, oldEntry, newEntry} {
+			if err := os.WriteFile(p, []byte("x"), 0600); err != nil {
+				t.Fatalf("write %s: %v", p, err)
+			}
+		}
+		_ = os.Chtimes(oldBlob, now.Add(-3*time.Hour), now.Add(-3*time.Hour))
+		_ = os.Chtimes(oldEntry, now.Add(-25*time.Hour), now.Add(-25*time.Hour))
+
+		ps.PruneDisk(now)
+
+		if _, err := os.Stat(oldBlob); !os.IsNotExist(err) {
+			t.Errorf("expected old blob to be pruned")
+		}
+		if _, err := os.Stat(newBlob); err != nil {
+			t.Errorf("expected new blob to remain: %v", err)
+		}
+		if _, err := os.Stat(oldEntry); !os.IsNotExist(err) {
+			t.Errorf("expected old entry to be pruned")
+		}
+		if _, err := os.Stat(newEntry); err != nil {
+			t.Errorf("expected new entry to remain: %v", err)
 		}
 	})
 }

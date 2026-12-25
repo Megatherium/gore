@@ -22,11 +22,12 @@ import (
 func main() {
 	cfg := config.Load()
 
-	log.Printf("Starting gore server on %s:%s (CacheDir=%s, CacheTTL=%s)",
-		cfg.Host, cfg.Port, cfg.CacheDir, cfg.CacheTTL)
+	log.Printf("Starting gore server on %s:%s (CacheDir=%s, CacheTTL=%s, MaxReleases=%d)",
+		cfg.Host, cfg.Port, cfg.CacheDir, cfg.CacheTTL, cfg.MaxReleases)
 
 	// Initialize GitHub Client
 	ghClient := github.NewClient(cfg.GitHubToken, nil)
+	ghClient.SetMaxReleases(cfg.MaxReleases)
 
 	// Initialize Store with local disk blob backing
 	memStore, err := store.NewMemoryStore(cfg.CacheDir)

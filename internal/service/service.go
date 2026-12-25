@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,6 +15,11 @@ import (
 	"github.com/Megatherium/gore/internal/route"
 	"github.com/Megatherium/gore/internal/sign"
 	"github.com/Megatherium/gore/internal/store"
+)
+
+const (
+	snapshotBuildTimeout = 2 * time.Minute
+	minEntryTTL          = 7 * 24 * time.Hour
 )
 
 var (
@@ -70,6 +76,30 @@ func NewService(cfg ServiceConfig) *Service {
 		cacheTTL:   cacheTTL,
 		webHandler: cfg.WebHandler,
 	}
+}
+
+// doSingleflight executes fn under singleflight key using a detached context so
+// client disconnects do not abort shared metadata builds.
+func (s *Service) doSingleflight(reqCtx context.Context, key string, fn func(ctx context.Context) (any, error)) (any, error) {
+	ch := s.sf.DoChan(key, func() (any, error) {
+		buildCtx, cancel := context.WithTimeout(context.Background(), snapshotBuildTimeout)
+		defer cancel()
+		return fn(buildCtx)
+	})
+
+	select {
+	case <-reqCtx.Done():
+		return nil, reqCtx.Err()
+	case res := <-ch:
+		return res.Val, res.Err
+	}
+}
+
+func (s *Service) entryTTL() time.Duration {
+	if s.cacheTTL > minEntryTTL {
+		return s.cacheTTL
+	}
+	return minEntryTTL
 }
 
 // ServeHTTP handles incoming HTTP requests.
@@ -148,6 +178,9 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err != nil {
+		if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
+			return
+		}
 		var incErr *IncompleteSnapshotError
 		if errors.As(err, &incErr) {
 			w.Header().Set("Retry-After", "5")
