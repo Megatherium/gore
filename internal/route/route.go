@@ -44,7 +44,18 @@ type RouteInfo struct {
 }
 
 var (
-	reHashedRpm = regexp.MustCompile(`^([0-9a-f]{64})-(primary|filelists|other)\.xml(\.gz)?$`)
+	reHashedRpm = regexp.MustCompile(`^([0-9a-f]{64})-((?:primary|filelists|other)\.xml(?:\.gz)?)$`)
+
+	staticRepomdRoutes = map[string]RouteType{
+		"repomd.xml":       TypeRepomd,
+		"repomd.xml.asc":   TypeRepomdAsc,
+		"primary.xml":      TypePrimary,
+		"primary.xml.gz":   TypePrimaryGz,
+		"filelists.xml":    TypeFilelists,
+		"filelists.xml.gz": TypeFilelistsGz,
+		"other.xml":        TypeOther,
+		"other.xml.gz":     TypeOtherGz,
+	}
 )
 
 // ParseRoute parses an incoming URL pathname into RouteInfo.
@@ -99,15 +110,14 @@ func ParseRoute(pathname string) RouteInfo {
 	if p(2) == "dists" && p(3) != "" {
 		route.Distribution = p(3)
 
-		if p(4) == "InRelease" {
+		switch p(4) {
+		case "InRelease":
 			route.Type = TypeInRelease
 			return route
-		}
-		if p(4) == "Release.gpg" {
+		case "Release.gpg":
 			route.Type = TypeReleaseGpg
 			return route
-		}
-		if p(4) == "Release" {
+		case "Release":
 			route.Type = TypeRelease
 			return route
 		}
@@ -116,19 +126,20 @@ func ParseRoute(pathname string) RouteInfo {
 			route.Component = p(4)
 			route.Architecture = strings.TrimPrefix(p(5), "binary-")
 
-			if p(6) == "Packages" {
+			switch p(6) {
+			case "Packages":
 				route.Type = TypePackages
 				return route
-			}
-			if p(6) == "Packages.gz" {
+			case "Packages.gz":
 				route.Type = TypePackagesGz
 				return route
-			}
-			if p(6) == "by-hash" && p(7) != "" && p(8) != "" {
-				route.Type = TypeByHash
-				route.HashType = p(7)
-				route.Hash = p(8)
-				return route
+			case "by-hash":
+				if p(7) != "" && p(8) != "" {
+					route.Type = TypeByHash
+					route.HashType = p(7)
+					route.Hash = p(8)
+					return route
+				}
 			}
 		}
 	}
@@ -148,50 +159,18 @@ func ParseRoute(pathname string) RouteInfo {
 	if p(2) == "repodata" {
 		file := p(3)
 
-		staticRoutes := map[string]RouteType{
-			"repomd.xml":       TypeRepomd,
-			"repomd.xml.asc":   TypeRepomdAsc,
-			"primary.xml":      TypePrimary,
-			"primary.xml.gz":   TypePrimaryGz,
-			"filelists.xml":    TypeFilelists,
-			"filelists.xml.gz": TypeFilelistsGz,
-			"other.xml":        TypeOther,
-			"other.xml.gz":     TypeOtherGz,
-		}
-
-		if t, ok := staticRoutes[file]; ok {
+		if t, ok := staticRepomdRoutes[file]; ok {
 			route.Type = t
 			return route
 		}
 
 		// Hashed metadata files: {sha256}-(primary|filelists|other).xml(.gz)?
 		if match := reHashedRpm.FindStringSubmatch(file); len(match) > 0 {
-			hash := match[1]
-			kind := match[2]
-			gzSuffix := match[3]
-
-			switch kind {
-			case "primary":
-				if gzSuffix != "" {
-					route.Type = TypePrimaryGz
-				} else {
-					route.Type = TypePrimary
-				}
-			case "filelists":
-				if gzSuffix != "" {
-					route.Type = TypeFilelistsGz
-				} else {
-					route.Type = TypeFilelists
-				}
-			case "other":
-				if gzSuffix != "" {
-					route.Type = TypeOtherGz
-				} else {
-					route.Type = TypeOther
-				}
+			if t, ok := staticRepomdRoutes[match[2]]; ok {
+				route.Type = t
+				route.Hash = match[1]
+				return route
 			}
-			route.Hash = hash
-			return route
 		}
 	}
 

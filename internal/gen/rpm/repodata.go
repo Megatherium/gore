@@ -3,6 +3,7 @@ package rpm
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -55,74 +56,42 @@ type RepomdBuildResult struct {
 	Hashes RepomdHashes
 }
 
+func buildRepomdSection(name string, sec RepomdFileSection, timestamp int64) (string, RepomdSectionHashes) {
+	xmlSha := xutil.SHA256String(sec.XML)
+	gzSha := xutil.SHA256(sec.GZ)
+	block := fmt.Sprintf(`  <data type="%s">
+    <checksum type="sha256">%s</checksum>
+    <open-checksum type="sha256">%s</open-checksum>
+    <location href="repodata/%s-%s.xml.gz"/>
+    <timestamp>%d</timestamp>
+    <size>%d</size>
+    <open-size>%d</open-size>
+  </data>`, name, gzSha, xmlSha, gzSha, name, timestamp, len(sec.GZ), len(sec.XML))
+	return block, RepomdSectionHashes{XML: xmlSha, GZ: gzSha}
+}
+
 // BuildRepomd generates repomd.xml with content-addressed SHA256 locations.
 func BuildRepomd(files RepomdFileInfo) (*RepomdBuildResult, error) {
-	primaryXmlSha := xutil.SHA256String(files.Primary.XML)
-	primaryGzSha := xutil.SHA256(files.Primary.GZ)
-
-	filelistsXmlSha := xutil.SHA256String(files.Filelists.XML)
-	filelistsGzSha := xutil.SHA256(files.Filelists.GZ)
-
-	otherXmlSha := xutil.SHA256String(files.Other.XML)
-	otherGzSha := xutil.SHA256(files.Other.GZ)
-
-	hashes := RepomdHashes{
-		Primary: RepomdSectionHashes{
-			XML: primaryXmlSha,
-			GZ:  primaryGzSha,
-		},
-		Filelists: RepomdSectionHashes{
-			XML: filelistsXmlSha,
-			GZ:  filelistsGzSha,
-		},
-		Other: RepomdSectionHashes{
-			XML: otherXmlSha,
-			GZ:  otherGzSha,
-		},
-	}
-
-	primarySize := len([]byte(files.Primary.XML))
-	filelistsSize := len([]byte(files.Filelists.XML))
-	otherSize := len([]byte(files.Other.XML))
+	primaryBlock, primaryHashes := buildRepomdSection("primary", files.Primary, files.Timestamp)
+	filelistsBlock, filelistsHashes := buildRepomdSection("filelists", files.Filelists, files.Timestamp)
+	otherBlock, otherHashes := buildRepomdSection("other", files.Other, files.Timestamp)
 
 	xml := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <repomd xmlns="http://linux.duke.edu/metadata/repo" xmlns:rpm="http://linux.duke.edu/metadata/rpm">
   <revision>%d</revision>
-  <data type="primary">
-    <checksum type="sha256">%s</checksum>
-    <open-checksum type="sha256">%s</open-checksum>
-    <location href="repodata/%s-primary.xml.gz"/>
-    <timestamp>%d</timestamp>
-    <size>%d</size>
-    <open-size>%d</open-size>
-  </data>
-  <data type="filelists">
-    <checksum type="sha256">%s</checksum>
-    <open-checksum type="sha256">%s</open-checksum>
-    <location href="repodata/%s-filelists.xml.gz"/>
-    <timestamp>%d</timestamp>
-    <size>%d</size>
-    <open-size>%d</open-size>
-  </data>
-  <data type="other">
-    <checksum type="sha256">%s</checksum>
-    <open-checksum type="sha256">%s</open-checksum>
-    <location href="repodata/%s-other.xml.gz"/>
-    <timestamp>%d</timestamp>
-    <size>%d</size>
-    <open-size>%d</open-size>
-  </data>
+%s
+%s
+%s
 </repomd>
-`,
-		files.Timestamp,
-		primaryGzSha, primaryXmlSha, primaryGzSha, files.Timestamp, len(files.Primary.GZ), primarySize,
-		filelistsGzSha, filelistsXmlSha, filelistsGzSha, files.Timestamp, len(files.Filelists.GZ), filelistsSize,
-		otherGzSha, otherXmlSha, otherGzSha, files.Timestamp, len(files.Other.GZ), otherSize,
-	)
+`, files.Timestamp, primaryBlock, filelistsBlock, otherBlock)
 
 	return &RepomdBuildResult{
-		XML:    xml,
-		Hashes: hashes,
+		XML: xml,
+		Hashes: RepomdHashes{
+			Primary:   primaryHashes,
+			Filelists: filelistsHashes,
+			Other:     otherHashes,
+		},
 	}, nil
 }
 
@@ -165,91 +134,37 @@ func sortedStringsCopy(in []string) []string {
 	if len(in) < 2 {
 		return in
 	}
-	out := make([]string, len(in))
-	copy(out, in)
-	sort.Strings(out)
+	out := slices.Clone(in)
+	slices.Sort(out)
 	return out
+}
+
+func generateRepodataXml(rootTag, attrs string, packages []rpmParser.RpmPackageEntry, render func(rpmParser.RpmPackageEntry) string) string {
+	packages = sortedRpmPackages(packages)
+	var sb strings.Builder
+	for i, pkg := range packages {
+		if i > 0 {
+			sb.WriteString("\n")
+		}
+		sb.WriteString(render(pkg))
+	}
+	return fmt.Sprintf("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<%s %s packages=\"%d\">\n%s\n</%s>\n",
+		rootTag, attrs, len(packages), sb.String(), rootTag)
 }
 
 // GeneratePrimaryXml generates primary.xml metadata.
 func GeneratePrimaryXml(packages []rpmParser.RpmPackageEntry) string {
-	packages = sortedRpmPackages(packages)
-	var sb strings.Builder
-	for i, pkg := range packages {
-		if i > 0 {
-			sb.WriteString("\n")
-		}
-		sb.WriteString(generatePackageXml(pkg))
-	}
-
-	packageEntries := sb.String()
-	if packageEntries != "" {
-		return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<metadata xmlns="http://linux.duke.edu/metadata/common" xmlns:rpm="http://linux.duke.edu/metadata/rpm" packages="%d">
-%s
-</metadata>
-`, len(packages), packageEntries)
-	}
-
-	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<metadata xmlns="http://linux.duke.edu/metadata/common" xmlns:rpm="http://linux.duke.edu/metadata/rpm" packages="%d">
-
-</metadata>
-`, len(packages))
+	return generateRepodataXml("metadata", `xmlns="http://linux.duke.edu/metadata/common" xmlns:rpm="http://linux.duke.edu/metadata/rpm"`, packages, generatePackageXml)
 }
 
 // GenerateFilelistsXml generates filelists.xml metadata.
 func GenerateFilelistsXml(packages []rpmParser.RpmPackageEntry) string {
-	packages = sortedRpmPackages(packages)
-	var sb strings.Builder
-	for i, pkg := range packages {
-		if i > 0 {
-			sb.WriteString("\n")
-		}
-		sb.WriteString(generateFilelistPackageXml(pkg))
-	}
-
-	packageEntries := sb.String()
-	if packageEntries != "" {
-		return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<filelists xmlns="http://linux.duke.edu/metadata/filelists" packages="%d">
-%s
-</filelists>
-`, len(packages), packageEntries)
-	}
-
-	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<filelists xmlns="http://linux.duke.edu/metadata/filelists" packages="%d">
-
-</filelists>
-`, len(packages))
+	return generateRepodataXml("filelists", `xmlns="http://linux.duke.edu/metadata/filelists"`, packages, generateFilelistPackageXml)
 }
 
 // GenerateOtherXml generates other.xml metadata.
 func GenerateOtherXml(packages []rpmParser.RpmPackageEntry) string {
-	packages = sortedRpmPackages(packages)
-	var sb strings.Builder
-	for i, pkg := range packages {
-		if i > 0 {
-			sb.WriteString("\n")
-		}
-		sb.WriteString(generateOtherPackageXml(pkg))
-	}
-
-	packageEntries := sb.String()
-	if packageEntries != "" {
-		return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<otherdata xmlns="http://linux.duke.edu/metadata/other" packages="%d">
-%s
-</otherdata>
-`, len(packages), packageEntries)
-	}
-
-	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<otherdata xmlns="http://linux.duke.edu/metadata/other" packages="%d">
-
-</otherdata>
-`, len(packages))
+	return generateRepodataXml("otherdata", `xmlns="http://linux.duke.edu/metadata/other"`, packages, generateOtherPackageXml)
 }
 
 func rpmFlagsToString(flags int) string {

@@ -24,93 +24,71 @@ var (
 	reSha256Line = regexp.MustCompile(`^([0-9a-f]{64})\s+\d+\s+(\S.*)$`)
 )
 
-func (s *Service) handleInRelease(ctx context.Context, w http.ResponseWriter, r *http.Request, rInfo route.RouteInfo) error {
+func (s *Service) buildAndCacheRelease(ctx context.Context, rInfo route.RouteInfo) (string, error) {
+	owner, repo, variant := rInfo.Owner, rInfo.Repo, rInfo.ReleaseVariant
+	res, err := s.doSingleflight(ctx, fmt.Sprintf("apt:%s:%s:%s", variant, owner, repo), func(buildCtx context.Context) (any, error) {
+		relContent, err := s.generateReleaseContent(buildCtx, rInfo)
+		if err != nil {
+			return nil, err
+		}
+		s.putCache(buildCtx, store.ReleaseKey(variant, owner, repo), "text/plain", []byte(relContent), s.cacheTTL)
+		return relContent, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return res.(string), nil
+}
+
+func (s *Service) handleInRelease(ctx context.Context, w http.ResponseWriter, rInfo route.RouteInfo) error {
 	owner, repo, variant := rInfo.Owner, rInfo.Repo, rInfo.ReleaseVariant
 
 	// Stale-while-revalidate: serve cached content immediately and refresh in the
 	// background only when the 5-minute release-ids-hash gate has expired.
-	cachedInRelease, foundContent, _ := s.store.Get(ctx, store.InReleaseKey(variant, owner, repo))
-	if foundContent {
+	if cachedInRelease, found, _ := s.store.Get(ctx, store.InReleaseKey(variant, owner, repo)); found {
 		s.maybeTriggerAptRefresh(ctx, rInfo)
-		w.Header().Set("Content-Type", "text/plain")
-		w.Header().Set("Cache-Control", "public, max-age=300")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(cachedInRelease.Body)
+		writeResponse(w, "text/plain", "public, max-age=300", cachedInRelease.Body)
 		return nil
 	}
 
-	res, err := s.doSingleflight(ctx, fmt.Sprintf("apt:%s:%s:%s", variant, owner, repo), func(buildCtx context.Context) (any, error) {
-		return s.generateReleaseContent(buildCtx, rInfo)
-	})
+	releaseContent, err := s.buildAndCacheRelease(ctx, rInfo)
 	if err != nil {
 		return err
 	}
-	releaseContent := res.(string)
 
-	var inRelease string
+	inRelease := releaseContent
 	if s.signer != nil {
 		signed, err := s.signer.SignCleartext(releaseContent)
 		if err != nil {
 			return fmt.Errorf("failed to sign InRelease: %w", err)
 		}
 		inRelease = signed
-	} else {
-		inRelease = releaseContent
 	}
 
-	_ = s.store.Put(ctx, store.InReleaseKey(variant, owner, repo), store.Entry{
-		Body:        []byte(inRelease),
-		ContentType: "text/plain",
-		ExpiresAt:   time.Now().Add(s.cacheTTL),
-	})
-	_ = s.store.Put(ctx, store.ReleaseKey(variant, owner, repo), store.Entry{
-		Body:        []byte(releaseContent),
-		ContentType: "text/plain",
-		ExpiresAt:   time.Now().Add(s.cacheTTL),
-	})
-
-	w.Header().Set("Content-Type", "text/plain")
-	w.Header().Set("Cache-Control", "public, max-age=300")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(inRelease))
+	s.putCache(ctx, store.InReleaseKey(variant, owner, repo), "text/plain", []byte(inRelease), s.cacheTTL)
+	writeResponse(w, "text/plain", "public, max-age=300", []byte(inRelease))
 	return nil
 }
 
-func (s *Service) handleRelease(ctx context.Context, w http.ResponseWriter, r *http.Request, rInfo route.RouteInfo) error {
+func (s *Service) handleRelease(ctx context.Context, w http.ResponseWriter, rInfo route.RouteInfo) error {
 	owner, repo, variant := rInfo.Owner, rInfo.Repo, rInfo.ReleaseVariant
 
-	cachedRelease, foundContent, _ := s.store.Get(ctx, store.ReleaseKey(variant, owner, repo))
-	if foundContent {
+	if cachedRelease, found, _ := s.store.Get(ctx, store.ReleaseKey(variant, owner, repo)); found {
 		s.maybeTriggerAptRefresh(ctx, rInfo)
-		w.Header().Set("Content-Type", "text/plain")
-		w.Header().Set("Cache-Control", "public, max-age=300")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(cachedRelease.Body)
+		writeResponse(w, "text/plain", "public, max-age=300", cachedRelease.Body)
 		return nil
 	}
 
-	res, err := s.doSingleflight(ctx, fmt.Sprintf("apt:%s:%s:%s", variant, owner, repo), func(buildCtx context.Context) (any, error) {
-		return s.generateReleaseContent(buildCtx, rInfo)
-	})
+	releaseContent, err := s.buildAndCacheRelease(ctx, rInfo)
 	if err != nil {
 		return err
 	}
-	releaseContent := res.(string)
 
-	_ = s.store.Put(ctx, store.ReleaseKey(variant, owner, repo), store.Entry{
-		Body:        []byte(releaseContent),
-		ContentType: "text/plain",
-		ExpiresAt:   time.Now().Add(s.cacheTTL),
-	})
-
-	w.Header().Set("Content-Type", "text/plain")
-	w.Header().Set("Cache-Control", "public, max-age=300")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(releaseContent))
+	writeResponse(w, "text/plain", "public, max-age=300", []byte(releaseContent))
 	return nil
 }
 
-func (s *Service) handleReleaseGpg(ctx context.Context, w http.ResponseWriter, r *http.Request, rInfo route.RouteInfo) error {
+func (s *Service) handleReleaseGpg(ctx context.Context, w http.ResponseWriter, rInfo route.RouteInfo) error {
 	if s.signer == nil {
 		http.Error(w, "No GPG key configured for signing", http.StatusNotFound)
 		return nil
@@ -118,33 +96,21 @@ func (s *Service) handleReleaseGpg(ctx context.Context, w http.ResponseWriter, r
 
 	owner, repo, variant := rInfo.Owner, rInfo.Repo, rInfo.ReleaseVariant
 
-	cachedSig, foundSig, _ := s.store.Get(ctx, store.ReleaseGpgKey(variant, owner, repo))
-	if foundSig {
+	if cachedSig, found, _ := s.store.Get(ctx, store.ReleaseGpgKey(variant, owner, repo)); found {
 		s.maybeTriggerAptRefresh(ctx, rInfo)
-		w.Header().Set("Content-Type", "application/pgp-signature")
-		w.Header().Set("Cache-Control", "public, max-age=300")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(cachedSig.Body)
+		writeResponse(w, "application/pgp-signature", "public, max-age=300", cachedSig.Body)
 		return nil
 	}
 
 	var releaseContent string
-	cachedRel, foundRel, _ := s.store.Get(ctx, store.ReleaseKey(variant, owner, repo))
-	if foundRel {
+	if cachedRel, found, _ := s.store.Get(ctx, store.ReleaseKey(variant, owner, repo)); found {
 		releaseContent = string(cachedRel.Body)
 	} else {
-		res, err := s.doSingleflight(ctx, fmt.Sprintf("apt:%s:%s:%s", variant, owner, repo), func(buildCtx context.Context) (any, error) {
-			return s.generateReleaseContent(buildCtx, rInfo)
-		})
+		var err error
+		releaseContent, err = s.buildAndCacheRelease(ctx, rInfo)
 		if err != nil {
 			return err
 		}
-		releaseContent = res.(string)
-		_ = s.store.Put(ctx, store.ReleaseKey(variant, owner, repo), store.Entry{
-			Body:        []byte(releaseContent),
-			ContentType: "text/plain",
-			ExpiresAt:   time.Now().Add(s.cacheTTL),
-		})
 	}
 
 	signature, err := s.signer.SignDetachedText(releaseContent)
@@ -152,24 +118,12 @@ func (s *Service) handleReleaseGpg(ctx context.Context, w http.ResponseWriter, r
 		return err
 	}
 
-	_ = s.store.Put(ctx, store.ReleaseGpgKey(variant, owner, repo), store.Entry{
-		Body:        []byte(signature),
-		ContentType: "application/pgp-signature",
-		ExpiresAt:   time.Now().Add(s.cacheTTL),
-	})
-
-	w.Header().Set("Content-Type", "application/pgp-signature")
-	w.Header().Set("Cache-Control", "public, max-age=300")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(signature))
+	s.putCache(ctx, store.ReleaseGpgKey(variant, owner, repo), "application/pgp-signature", []byte(signature), s.cacheTTL)
+	writeResponse(w, "application/pgp-signature", "public, max-age=300", []byte(signature))
 	return nil
 }
 
-func (s *Service) handlePackages(ctx context.Context, w http.ResponseWriter, r *http.Request, rInfo route.RouteInfo, gz bool) error {
-	return s.servePackagesFromBlob(ctx, w, r, rInfo, gz)
-}
-
-func (s *Service) handleByHash(ctx context.Context, w http.ResponseWriter, r *http.Request, rInfo route.RouteInfo) error {
+func (s *Service) handleByHash(ctx context.Context, w http.ResponseWriter, rInfo route.RouteInfo) error {
 	if rInfo.HashType != "SHA256" {
 		http.Error(w, fmt.Sprintf("Unsupported hash type: %s", rInfo.HashType), http.StatusNotFound)
 		return nil
@@ -187,14 +141,11 @@ func (s *Service) handleByHash(ctx context.Context, w http.ResponseWriter, r *ht
 		contentType = "application/octet-stream"
 	}
 
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "public, max-age=86400")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(blob.Body)
+	writeResponse(w, contentType, "public, max-age=86400", blob.Body)
 	return nil
 }
 
-func (s *Service) servePackagesFromBlob(ctx context.Context, w http.ResponseWriter, r *http.Request, rInfo route.RouteInfo, gz bool) error {
+func (s *Service) handlePackages(ctx context.Context, w http.ResponseWriter, rInfo route.RouteInfo, gz bool) error {
 	owner, repo, component, arch, variant := rInfo.Owner, rInfo.Repo, rInfo.Component, rInfo.Architecture, rInfo.ReleaseVariant
 	contentType := "text/plain"
 	emptyBody := []byte("")
@@ -211,23 +162,13 @@ func (s *Service) servePackagesFromBlob(ctx context.Context, w http.ResponseWrit
 	if foundRel {
 		releaseContent = string(cachedRel.Body)
 	} else {
-		res, err := s.doSingleflight(ctx, fmt.Sprintf("apt:%s:%s:%s", variant, owner, repo), func(buildCtx context.Context) (any, error) {
-			return s.generateReleaseContent(buildCtx, rInfo)
-		})
+		var err error
+		releaseContent, err = s.buildAndCacheRelease(ctx, rInfo)
 		if err != nil {
-			w.Header().Set("Content-Type", contentType)
-			w.Header().Set("Cache-Control", "public, max-age=300")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(emptyBody)
+			writeResponse(w, contentType, "public, max-age=300", emptyBody)
 			return nil
 		}
-		releaseContent = res.(string)
 		refreshed = true
-		_ = s.store.Put(ctx, store.ReleaseKey(variant, owner, repo), store.Entry{
-			Body:        []byte(releaseContent),
-			ContentType: "text/plain",
-			ExpiresAt:   time.Now().Add(s.cacheTTL),
-		})
 	}
 
 	findAndFetch := func(rel string) ([]byte, bool) {
@@ -235,8 +176,7 @@ func (s *Service) servePackagesFromBlob(ctx context.Context, w http.ResponseWrit
 		if sha == "" {
 			return nil, false
 		}
-		blobKey := store.PackagesBlobKey(variant, owner, repo, sha)
-		blob, found, _ := s.store.Get(ctx, blobKey)
+		blob, found, _ := s.store.Get(ctx, store.PackagesBlobKey(variant, owner, repo, sha))
 		if !found {
 			return nil, false
 		}
@@ -245,34 +185,18 @@ func (s *Service) servePackagesFromBlob(ctx context.Context, w http.ResponseWrit
 
 	data, found := findAndFetch(releaseContent)
 	if !found && !refreshed {
-		res, err := s.doSingleflight(ctx, fmt.Sprintf("apt:%s:%s:%s", variant, owner, repo), func(buildCtx context.Context) (any, error) {
-			return s.generateReleaseContent(buildCtx, rInfo)
-		})
-		if err == nil {
-			releaseContent = res.(string)
-			_ = s.store.Put(ctx, store.ReleaseKey(variant, owner, repo), store.Entry{
-				Body:        []byte(releaseContent),
-				ContentType: "text/plain",
-				ExpiresAt:   time.Now().Add(s.cacheTTL),
-			})
-			data, found = findAndFetch(releaseContent)
-			refreshed = true
+		if rel, err := s.buildAndCacheRelease(ctx, rInfo); err == nil {
+			data, found = findAndFetch(rel)
 		}
 	}
 
 	if found {
 		s.maybeTriggerAptRefresh(ctx, rInfo)
-		w.Header().Set("Content-Type", contentType)
-		w.Header().Set("Cache-Control", "public, max-age=300")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(data)
+		writeResponse(w, contentType, "public, max-age=300", data)
 		return nil
 	}
 
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "public, max-age=300")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(emptyBody)
+	writeResponse(w, contentType, "public, max-age=300", emptyBody)
 	return nil
 }
 
@@ -316,19 +240,8 @@ func (s *Service) writeAptPackagesBlobs(ctx context.Context, owner, repo, varian
 		return err
 	}
 
-	contentSha := xutil.SHA256(contentBytes)
-	gzSha := xutil.SHA256(gzBytes)
-
-	_ = s.store.Put(ctx, store.PackagesBlobKey(variant, owner, repo, contentSha), store.Entry{
-		Body:        contentBytes,
-		ContentType: "text/plain",
-		ExpiresAt:   time.Now().Add(s.cacheTTL),
-	})
-	_ = s.store.Put(ctx, store.PackagesBlobKey(variant, owner, repo, gzSha), store.Entry{
-		Body:        gzBytes,
-		ContentType: "application/gzip",
-		ExpiresAt:   time.Now().Add(s.cacheTTL),
-	})
+	s.putCache(ctx, store.PackagesBlobKey(variant, owner, repo, xutil.SHA256(contentBytes)), "text/plain", contentBytes, s.cacheTTL)
+	s.putCache(ctx, store.PackagesBlobKey(variant, owner, repo, xutil.SHA256(gzBytes)), "application/gzip", gzBytes, s.cacheTTL)
 	return nil
 }
 
@@ -349,12 +262,7 @@ func (s *Service) generateReleaseContentFromReleases(ctx context.Context, rInfo 
 		return "", fmt.Errorf("no releases found for %s/%s", owner, repo)
 	}
 
-	var allAssets []github.GitHubAsset
-	for _, rel := range releases {
-		allAssets = append(allAssets, rel.Assets...)
-	}
-
-	debAssets := github.FilterDebAssets(allAssets)
+	debAssets := github.FilterDebAssets(collectReleaseAssets(releases))
 	archs := github.GetArchitecturesFromAssets(debAssets)
 
 	packagesContentByArch := make(map[string]string)
@@ -372,19 +280,9 @@ func (s *Service) generateReleaseContentFromReleases(ctx context.Context, rInfo 
 		_ = s.writeAptPackagesBlobs(ctx, owner, repo, variant, content)
 	}
 
-	mostRecentDate := time.Now()
-	for _, rel := range releases {
-		if rel.PublishedAt != nil {
-			if t, err := time.Parse(time.RFC3339, *rel.PublishedAt); err == nil {
-				mostRecentDate = t
-				break
-			}
-		}
-	}
-
 	config := apt.DefaultReleaseConfig(owner, repo)
 	config.Architectures = archs
-	config.Date = mostRecentDate
+	config.Date = mostRecentPublishedAt(releases)
 
 	entries, err := apt.BuildReleaseEntries(packagesContentByArch, component)
 	if err != nil {
@@ -393,33 +291,9 @@ func (s *Service) generateReleaseContentFromReleases(ctx context.Context, rInfo 
 
 	releaseContent := apt.GenerateReleaseFile(config, entries)
 
-	// Save release IDs hash
-	var minimalReleases []store.GitHubReleaseMinimal
-	for _, r := range releases {
-		var minAssets []store.GitHubAssetMinimal
-		for _, a := range r.Assets {
-			minAssets = append(minAssets, store.GitHubAssetMinimal{
-				Name:   a.Name,
-				Size:   a.Size,
-				Digest: a.Digest,
-			})
-		}
-		minimalReleases = append(minimalReleases, store.GitHubReleaseMinimal{
-			ID:     r.ID,
-			Assets: minAssets,
-		})
-	}
-	releaseHash := store.ComputeReleaseIdsHash(minimalReleases)
-	_ = s.store.Put(ctx, store.ReleaseIdsHashKey(variant, owner, repo), store.Entry{
-		Body:        []byte(releaseHash),
-		ContentType: "text/plain",
-		ExpiresAt:   time.Now().Add(5 * time.Minute),
-	})
-	_ = s.store.Put(ctx, store.LastReleaseIdsHashKey(variant, owner, repo), store.Entry{
-		Body:        []byte(releaseHash),
-		ContentType: "text/plain",
-		ExpiresAt:   time.Now().Add(s.cacheTTL),
-	})
+	releaseHash := computeReleaseIdsHash(releases)
+	s.putCache(ctx, store.ReleaseIdsHashKey(variant, owner, repo), "text/plain", []byte(releaseHash), 5*time.Minute)
+	s.putCache(ctx, store.LastReleaseIdsHashKey(variant, owner, repo), "text/plain", []byte(releaseHash), s.cacheTTL)
 
 	return releaseContent, nil
 }
@@ -449,11 +323,7 @@ func (s *Service) buildDebPackageEntries(ctx context.Context, owner, repo string
 			entry, err := s.fetchAndBuildDebEntry(ctx, a)
 			if err == nil && entry != nil {
 				if entryBytes, mErr := json.Marshal(entry); mErr == nil {
-					_ = s.store.Put(ctx, cacheKey, store.Entry{
-						Body:        entryBytes,
-						ContentType: "application/json",
-						ExpiresAt:   time.Now().Add(s.entryTTL()),
-					})
+					s.putCache(ctx, cacheKey, "application/json", entryBytes, s.entryTTL())
 				}
 				results[idx] = entry
 			}
@@ -553,31 +423,12 @@ func (s *Service) triggerAptRefresh(rInfo route.RouteInfo) {
 			return nil, nil
 		}
 
-		var minimalReleases []store.GitHubReleaseMinimal
-		for _, r := range releases {
-			var minAssets []store.GitHubAssetMinimal
-			for _, a := range r.Assets {
-				minAssets = append(minAssets, store.GitHubAssetMinimal{
-					Name:   a.Name,
-					Size:   a.Size,
-					Digest: a.Digest,
-				})
-			}
-			minimalReleases = append(minimalReleases, store.GitHubReleaseMinimal{
-				ID:     r.ID,
-				Assets: minAssets,
-			})
-		}
-		currentHash := store.ComputeReleaseIdsHash(minimalReleases)
+		currentHash := computeReleaseIdsHash(releases)
 
 		lastKnownEntry, foundLast, _ := s.store.Get(ctx, store.LastReleaseIdsHashKey(variant, owner, repo))
 		if foundLast && string(lastKnownEntry.Body) == currentHash {
 			// Unchanged: renew the 5-minute gate without rebuilding.
-			_ = s.store.Put(ctx, store.ReleaseIdsHashKey(variant, owner, repo), store.Entry{
-				Body:        []byte(currentHash),
-				ContentType: "text/plain",
-				ExpiresAt:   time.Now().Add(5 * time.Minute),
-			})
+			s.putCache(ctx, store.ReleaseIdsHashKey(variant, owner, repo), "text/plain", []byte(currentHash), 5*time.Minute)
 			return nil, nil
 		}
 
@@ -586,31 +437,17 @@ func (s *Service) triggerAptRefresh(rInfo route.RouteInfo) {
 			if err != nil {
 				return nil, err
 			}
-			_ = s.store.Put(buildCtx, store.ReleaseKey(variant, owner, repo), store.Entry{
-				Body:        []byte(relContent),
-				ContentType: "text/plain",
-				ExpiresAt:   time.Now().Add(s.cacheTTL),
-			})
+			s.putCache(buildCtx, store.ReleaseKey(variant, owner, repo), "text/plain", []byte(relContent), s.cacheTTL)
 			if s.signer != nil {
-				inRelease, err := s.signer.SignCleartext(relContent)
-				if err != nil {
+				if inRelease, err := s.signer.SignCleartext(relContent); err != nil {
 					log.Printf("apt refresh %s/%s[%s]: InRelease signing failed: %v", owner, repo, variant, err)
 				} else {
-					_ = s.store.Put(buildCtx, store.InReleaseKey(variant, owner, repo), store.Entry{
-						Body:        []byte(inRelease),
-						ContentType: "text/plain",
-						ExpiresAt:   time.Now().Add(s.cacheTTL),
-					})
+					s.putCache(buildCtx, store.InReleaseKey(variant, owner, repo), "text/plain", []byte(inRelease), s.cacheTTL)
 				}
-				relGpg, err := s.signer.SignDetachedText(relContent)
-				if err != nil {
+				if relGpg, err := s.signer.SignDetachedText(relContent); err != nil {
 					log.Printf("apt refresh %s/%s[%s]: Release.gpg signing failed: %v", owner, repo, variant, err)
 				} else {
-					_ = s.store.Put(buildCtx, store.ReleaseGpgKey(variant, owner, repo), store.Entry{
-						Body:        []byte(relGpg),
-						ContentType: "application/pgp-signature",
-						ExpiresAt:   time.Now().Add(s.cacheTTL),
-					})
+					s.putCache(buildCtx, store.ReleaseGpgKey(variant, owner, repo), "application/pgp-signature", []byte(relGpg), s.cacheTTL)
 				}
 			}
 			return relContent, nil

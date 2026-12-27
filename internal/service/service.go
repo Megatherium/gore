@@ -95,6 +95,60 @@ func (s *Service) doSingleflight(reqCtx context.Context, key string, fn func(ctx
 	}
 }
 
+// writeResponse writes a 200 OK HTTP response with the given headers and body.
+func writeResponse(w http.ResponseWriter, contentType, cacheControl string, body []byte) {
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", cacheControl)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}
+
+func (s *Service) putCache(ctx context.Context, key, contentType string, body []byte, ttl time.Duration) {
+	_ = s.store.Put(ctx, key, store.Entry{
+		Body:        body,
+		ContentType: contentType,
+		ExpiresAt:   time.Now().Add(ttl),
+	})
+}
+
+func computeReleaseIdsHash(releases []github.GitHubRelease) string {
+	minimal := make([]store.GitHubReleaseMinimal, len(releases))
+	for i, r := range releases {
+		minAssets := make([]store.GitHubAssetMinimal, len(r.Assets))
+		for j, a := range r.Assets {
+			minAssets[j] = store.GitHubAssetMinimal{
+				Name:   a.Name,
+				Size:   a.Size,
+				Digest: a.Digest,
+			}
+		}
+		minimal[i] = store.GitHubReleaseMinimal{
+			ID:     r.ID,
+			Assets: minAssets,
+		}
+	}
+	return store.ComputeReleaseIdsHash(minimal)
+}
+
+func collectReleaseAssets(releases []github.GitHubRelease) []github.GitHubAsset {
+	var all []github.GitHubAsset
+	for _, rel := range releases {
+		all = append(all, rel.Assets...)
+	}
+	return all
+}
+
+func mostRecentPublishedAt(releases []github.GitHubRelease) time.Time {
+	for _, rel := range releases {
+		if rel.PublishedAt != nil {
+			if t, err := time.Parse(time.RFC3339, *rel.PublishedAt); err == nil {
+				return t
+			}
+		}
+	}
+	return time.Now()
+}
+
 func (s *Service) entryTTL() time.Duration {
 	if s.cacheTTL > minEntryTTL {
 		return s.cacheTTL
@@ -139,37 +193,37 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch rInfo.Type {
 	case route.TypePublicKey:
-		err = s.handlePublicKey(w, r)
+		err = s.handlePublicKey(w)
 	case route.TypeInRelease:
-		err = s.handleInRelease(ctx, w, r, rInfo)
+		err = s.handleInRelease(ctx, w, rInfo)
 	case route.TypeRelease:
-		err = s.handleRelease(ctx, w, r, rInfo)
+		err = s.handleRelease(ctx, w, rInfo)
 	case route.TypeReleaseGpg:
-		err = s.handleReleaseGpg(ctx, w, r, rInfo)
+		err = s.handleReleaseGpg(ctx, w, rInfo)
 	case route.TypePackages:
-		err = s.handlePackages(ctx, w, r, rInfo, false)
+		err = s.handlePackages(ctx, w, rInfo, false)
 	case route.TypePackagesGz:
-		err = s.handlePackages(ctx, w, r, rInfo, true)
+		err = s.handlePackages(ctx, w, rInfo, true)
 	case route.TypeByHash:
-		err = s.handleByHash(ctx, w, r, rInfo)
+		err = s.handleByHash(ctx, w, rInfo)
 	case route.TypeBinary:
 		err = s.handleBinaryRedirect(ctx, w, r, rInfo, "deb")
 	case route.TypeRepomd:
-		err = s.handleRepomd(ctx, w, r, rInfo)
+		err = s.handleRepomd(ctx, w, rInfo)
 	case route.TypeRepomdAsc:
-		err = s.handleRepomdAsc(ctx, w, r, rInfo)
+		err = s.handleRepomdAsc(ctx, w, rInfo)
 	case route.TypePrimary:
-		err = s.handleRpmXml(ctx, w, r, rInfo, "primary", false)
+		err = s.handleRpmXml(ctx, w, rInfo, "primary", false)
 	case route.TypePrimaryGz:
-		err = s.handleRpmXml(ctx, w, r, rInfo, "primary", true)
+		err = s.handleRpmXml(ctx, w, rInfo, "primary", true)
 	case route.TypeFilelists:
-		err = s.handleRpmXml(ctx, w, r, rInfo, "filelists", false)
+		err = s.handleRpmXml(ctx, w, rInfo, "filelists", false)
 	case route.TypeFilelistsGz:
-		err = s.handleRpmXml(ctx, w, r, rInfo, "filelists", true)
+		err = s.handleRpmXml(ctx, w, rInfo, "filelists", true)
 	case route.TypeOther:
-		err = s.handleRpmXml(ctx, w, r, rInfo, "other", false)
+		err = s.handleRpmXml(ctx, w, rInfo, "other", false)
 	case route.TypeOtherGz:
-		err = s.handleRpmXml(ctx, w, r, rInfo, "other", true)
+		err = s.handleRpmXml(ctx, w, rInfo, "other", true)
 	case route.TypeRpmBinary:
 		err = s.handleBinaryRedirect(ctx, w, r, rInfo, "rpm")
 	default:
@@ -191,7 +245,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Service) handlePublicKey(w http.ResponseWriter, r *http.Request) error {
+func (s *Service) handlePublicKey(w http.ResponseWriter) error {
 	if s.signer == nil {
 		http.Error(w, "No GPG key configured", http.StatusNotFound)
 		return nil
@@ -202,9 +256,6 @@ func (s *Service) handlePublicKey(w http.ResponseWriter, r *http.Request) error 
 		return err
 	}
 
-	w.Header().Set("Content-Type", "application/pgp-keys")
-	w.Header().Set("Cache-Control", "public, max-age=86400")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(pubKey))
+	writeResponse(w, "application/pgp-keys", "public, max-age=86400", []byte(pubKey))
 	return nil
 }

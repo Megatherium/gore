@@ -308,43 +308,35 @@ func ParseRpmBuffer(buffer []byte) (*RpmHeaderData, error) {
 	}, nil
 }
 
-func skipHeader(b []byte, offset int) (int, error) {
+func readHeaderLayout(b []byte, offset int) (nindex, indexStart, dataStart, headerEnd int, err error) {
 	if offset+HeaderHeaderSize > len(b) {
-		return 0, &ErrRpmHeaderTruncated{Required: offset + HeaderHeaderSize, Available: len(b)}
+		return 0, 0, 0, 0, &ErrRpmHeaderTruncated{Required: offset + HeaderHeaderSize, Available: len(b)}
 	}
-
 	if !bytes.Equal(b[offset:offset+len(HeaderMagic)], HeaderMagic) {
-		return 0, fmt.Errorf("invalid RPM header magic at offset %d", offset)
+		return 0, 0, 0, 0, fmt.Errorf("invalid RPM header magic at offset %d", offset)
 	}
 
-	nindex := int(binary.BigEndian.Uint32(b[offset+8 : offset+12]))
+	nindex = int(binary.BigEndian.Uint32(b[offset+8 : offset+12]))
 	hsize := int(binary.BigEndian.Uint32(b[offset+12 : offset+16]))
+	indexStart = offset + HeaderHeaderSize
+	dataStart = indexStart + (nindex * 16)
+	headerEnd = dataStart + hsize
 
-	end := offset + HeaderHeaderSize + (nindex * 16) + hsize
-	if end > len(b) {
-		return 0, &ErrRpmHeaderTruncated{Required: end, Available: len(b)}
+	if headerEnd > len(b) {
+		return 0, 0, 0, 0, &ErrRpmHeaderTruncated{Required: headerEnd, Available: len(b)}
 	}
-	return end, nil
+	return nindex, indexStart, dataStart, headerEnd, nil
+}
+
+func skipHeader(b []byte, offset int) (int, error) {
+	_, _, _, end, err := readHeaderLayout(b, offset)
+	return end, err
 }
 
 func parseHeader(b []byte, offset int) (map[int]any, error) {
-	if offset+HeaderHeaderSize > len(b) {
-		return nil, &ErrRpmHeaderTruncated{Required: offset + HeaderHeaderSize, Available: len(b)}
-	}
-
-	if !bytes.Equal(b[offset:offset+len(HeaderMagic)], HeaderMagic) {
-		return nil, fmt.Errorf("invalid RPM header magic at offset %d", offset)
-	}
-
-	nindex := int(binary.BigEndian.Uint32(b[offset+8 : offset+12]))
-	hsize := int(binary.BigEndian.Uint32(b[offset+12 : offset+16]))
-
-	indexStart := offset + HeaderHeaderSize
-	dataStart := indexStart + (nindex * 16)
-	headerEnd := dataStart + hsize
-
-	if headerEnd > len(b) {
-		return nil, &ErrRpmHeaderTruncated{Required: headerEnd, Available: len(b)}
+	nindex, indexStart, dataStart, _, err := readHeaderLayout(b, offset)
+	if err != nil {
+		return nil, err
 	}
 
 	results := make(map[int]any)
@@ -370,81 +362,41 @@ func parseHeader(b []byte, offset int) (map[int]any, error) {
 	return results, nil
 }
 
+func readIntTag(b []byte, offset, count, width int, decode func([]byte) int64) any {
+	if count > 1 {
+		ints := make([]int64, count)
+		for i := 0; i < count; i++ {
+			pos := offset + (i * width)
+			if pos+width <= len(b) {
+				ints[i] = decode(b[pos : pos+width])
+			}
+		}
+		return ints
+	}
+	if offset+width <= len(b) {
+		return decode(b[offset : offset+width])
+	}
+	return int64(0)
+}
+
 func readTagValue(b []byte, offset int, tagType int, count int) any {
 	switch tagType {
 	case TypeINT32:
-		if count > 1 {
-			ints := make([]int, count)
-			for i := 0; i < count; i++ {
-				pos := offset + (i * 4)
-				if pos+4 <= len(b) {
-					ints[i] = int(binary.BigEndian.Uint32(b[pos : pos+4]))
-				}
-			}
-			return ints
-		}
-		if offset+4 <= len(b) {
-			return int(binary.BigEndian.Uint32(b[offset : offset+4]))
-		}
-		return 0
-
+		return readIntTag(b, offset, count, 4, func(p []byte) int64 { return int64(binary.BigEndian.Uint32(p)) })
 	case TypeINT64:
-		if count > 1 {
-			ints := make([]int64, count)
-			for i := 0; i < count; i++ {
-				pos := offset + (i * 8)
-				if pos+8 <= len(b) {
-					ints[i] = int64(binary.BigEndian.Uint64(b[pos : pos+8]))
-				}
-			}
-			return ints
-		}
-		if offset+8 <= len(b) {
-			return int64(binary.BigEndian.Uint64(b[offset : offset+8]))
-		}
-		return int64(0)
-
+		return readIntTag(b, offset, count, 8, func(p []byte) int64 { return int64(binary.BigEndian.Uint64(p)) })
 	case TypeINT16:
-		if count > 1 {
-			ints := make([]int, count)
-			for i := 0; i < count; i++ {
-				pos := offset + (i * 2)
-				if pos+2 <= len(b) {
-					ints[i] = int(binary.BigEndian.Uint16(b[pos : pos+2]))
-				}
-			}
-			return ints
-		}
-		if offset+2 <= len(b) {
-			return int(binary.BigEndian.Uint16(b[offset : offset+2]))
-		}
-		return 0
-
+		return readIntTag(b, offset, count, 2, func(p []byte) int64 { return int64(binary.BigEndian.Uint16(p)) })
 	case TypeINT8, TypeCHAR:
-		if count > 1 {
-			ints := make([]int, count)
-			for i := 0; i < count; i++ {
-				if offset+i < len(b) {
-					ints[i] = int(b[offset+i])
-				}
-			}
-			return ints
-		}
-		if offset < len(b) {
-			return int(b[offset])
-		}
-		return 0
-
+		return readIntTag(b, offset, count, 1, func(p []byte) int64 { return int64(p[0]) })
 	case TypeSTRING, TypeI18NSTRING:
 		end := offset
 		for end < len(b) && b[end] != 0 {
 			end++
 		}
 		return string(b[offset:end])
-
 	case TypeSTRING_ARRAY:
 		return ParseStringArray(b, offset, count)
-
 	default:
 		return nil
 	}
@@ -472,14 +424,8 @@ func getInt(m map[int]any, tag int, fallback int) int {
 		return fallback
 	}
 	switch n := v.(type) {
-	case int:
-		return n
 	case int64:
 		return int(n)
-	case []int:
-		if len(n) > 0 {
-			return n[0]
-		}
 	case []int64:
 		if len(n) > 0 {
 			return int(n[0])
@@ -522,16 +468,12 @@ func getIntSlice(m map[int]any, tag int) []int {
 		return []int{}
 	}
 	switch n := v.(type) {
-	case []int:
-		return n
 	case []int64:
 		ints := make([]int, len(n))
 		for i, x := range n {
 			ints[i] = int(x)
 		}
 		return ints
-	case int:
-		return []int{n}
 	case int64:
 		return []int{int(n)}
 	}
@@ -567,16 +509,7 @@ func buildChangelog(tags map[int]any) []RpmChangelogEntry {
 	names := getStringSlice(tags, TagCHANGELOGNAME)
 	texts := getStringSlice(tags, TagCHANGELOGTEXT)
 
-	count := len(times)
-	if len(names) < count {
-		count = len(names)
-	}
-	if len(texts) < count {
-		count = len(texts)
-	}
-	if count > 10 {
-		count = 10
-	}
+	count := min(len(times), len(names), len(texts), 10)
 
 	entries := make([]RpmChangelogEntry, count)
 	for i := 0; i < count; i++ {

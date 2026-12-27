@@ -93,28 +93,21 @@ func (h *Handler) handleRoot(w http.ResponseWriter, r *http.Request) {
 		fingerprintFooter = fmt.Sprintf(" · Fingerprint: %s", fp)
 	}
 
-	accept := r.Header.Get("Accept")
-	if strings.Contains(accept, "text/html") {
-		content := readmeHTML
-		content = strings.ReplaceAll(content, "{{BASE_URL}}", baseURL)
-		content = strings.ReplaceAll(content, "{{FINGERPRINT_COMMENT}}", fingerprintComment)
-		content = strings.ReplaceAll(content, "{{FINGERPRINT_FOOTER}}", fingerprintFooter)
-
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "public, max-age=300")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(content))
-		return
+	tmpl, contentType := readmeMD, "text/markdown; charset=utf-8"
+	if strings.Contains(r.Header.Get("Accept"), "text/html") {
+		tmpl, contentType = readmeHTML, "text/html; charset=utf-8"
 	}
 
-	content := readmeMD
-	content = strings.ReplaceAll(content, "{{BASE_URL}}", baseURL)
-	content = strings.ReplaceAll(content, "{{FINGERPRINT_COMMENT}}", fingerprintComment)
+	replacer := strings.NewReplacer(
+		"{{BASE_URL}}", baseURL,
+		"{{FINGERPRINT_COMMENT}}", fingerprintComment,
+		"{{FINGERPRINT_FOOTER}}", fingerprintFooter,
+	)
 
-	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "public, max-age=300")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(content))
+	_, _ = w.Write([]byte(replacer.Replace(tmpl)))
 }
 
 func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {

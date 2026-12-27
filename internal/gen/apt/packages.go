@@ -27,55 +27,32 @@ func GeneratePackageEntry(entry PackageEntry) string {
 	lines = append(lines, fmt.Sprintf("Architecture: %s", c.Architecture))
 
 	// Optional fields
-	if c.Maintainer != "" {
-		lines = append(lines, fmt.Sprintf("Maintainer: %s", c.Maintainer))
+	addField := func(name, value string) {
+		if value != "" {
+			lines = append(lines, fmt.Sprintf("%s: %s", name, value))
+		}
 	}
+	addField("Maintainer", c.Maintainer)
 	if c.InstalledSize > 0 {
 		lines = append(lines, fmt.Sprintf("Installed-Size: %d", c.InstalledSize))
 	}
-	if c.Depends != "" {
-		lines = append(lines, fmt.Sprintf("Depends: %s", c.Depends))
-	}
-	if c.PreDepends != "" {
-		lines = append(lines, fmt.Sprintf("Pre-Depends: %s", c.PreDepends))
-	}
-	if c.Recommends != "" {
-		lines = append(lines, fmt.Sprintf("Recommends: %s", c.Recommends))
-	}
-	if c.Suggests != "" {
-		lines = append(lines, fmt.Sprintf("Suggests: %s", c.Suggests))
-	}
-	if c.Breaks != "" {
-		lines = append(lines, fmt.Sprintf("Breaks: %s", c.Breaks))
-	}
-	if c.Enhances != "" {
-		lines = append(lines, fmt.Sprintf("Enhances: %s", c.Enhances))
-	}
-	if c.Conflicts != "" {
-		lines = append(lines, fmt.Sprintf("Conflicts: %s", c.Conflicts))
-	}
-	if c.Replaces != "" {
-		lines = append(lines, fmt.Sprintf("Replaces: %s", c.Replaces))
-	}
-	if c.Provides != "" {
-		lines = append(lines, fmt.Sprintf("Provides: %s", c.Provides))
-	}
-	if c.Section != "" {
-		lines = append(lines, fmt.Sprintf("Section: %s", c.Section))
-	}
-	if c.Priority != "" {
-		lines = append(lines, fmt.Sprintf("Priority: %s", c.Priority))
-	}
-	if c.Homepage != "" {
-		lines = append(lines, fmt.Sprintf("Homepage: %s", c.Homepage))
-	}
+	addField("Depends", c.Depends)
+	addField("Pre-Depends", c.PreDepends)
+	addField("Recommends", c.Recommends)
+	addField("Suggests", c.Suggests)
+	addField("Breaks", c.Breaks)
+	addField("Enhances", c.Enhances)
+	addField("Conflicts", c.Conflicts)
+	addField("Replaces", c.Replaces)
+	addField("Provides", c.Provides)
+	addField("Section", c.Section)
+	addField("Priority", c.Priority)
+	addField("Homepage", c.Homepage)
 
 	// File info
 	lines = append(lines, fmt.Sprintf("Filename: %s", entry.Filename))
 	lines = append(lines, fmt.Sprintf("Size: %d", entry.Size))
-	if entry.SHA256 != "" {
-		lines = append(lines, fmt.Sprintf("SHA256: %s", entry.SHA256))
-	}
+	addField("SHA256", entry.SHA256)
 
 	// Description (can be multi-line). Continuation lines keep their relative
 	// indentation; the parser already stripped exactly one leading whitespace

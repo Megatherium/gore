@@ -20,18 +20,38 @@ type Signer struct {
 	publicKeyOverride string
 }
 
+func readFirstEntity(armoredKey string) (*openpgp.Entity, error) {
+	keyring, err := openpgp.ReadArmoredKeyRing(strings.NewReader(armoredKey))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read armored key: %w", err)
+	}
+	if len(keyring) == 0 {
+		return nil, fmt.Errorf("no keys found in armored key")
+	}
+	return keyring[0], nil
+}
+
+func armorPublicKey(entity *openpgp.Entity) (string, error) {
+	var buf bytes.Buffer
+	w, err := armor.Encode(&buf, openpgp.PublicKeyType, nil)
+	if err != nil {
+		return "", fmt.Errorf("failed to create armor writer: %w", err)
+	}
+	if err := entity.Serialize(w); err != nil {
+		return "", fmt.Errorf("failed to serialize public key: %w", err)
+	}
+	if err := w.Close(); err != nil {
+		return "", fmt.Errorf("failed to close armor writer: %w", err)
+	}
+	return buf.String(), nil
+}
+
 // NewSigner creates a new Signer from an armored private key and optional passphrase.
 func NewSigner(armoredPrivateKey string, passphrase string) (*Signer, error) {
-	keyring, err := openpgp.ReadArmoredKeyRing(strings.NewReader(armoredPrivateKey))
+	entity, err := readFirstEntity(armoredPrivateKey)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read private key: %w", err)
+		return nil, err
 	}
-
-	if len(keyring) == 0 {
-		return nil, fmt.Errorf("no keys found in keyring")
-	}
-
-	entity := keyring[0]
 	if entity.PrivateKey == nil {
 		return nil, fmt.Errorf("key has no private key")
 	}
@@ -113,22 +133,7 @@ func (s *Signer) PublicKey() (string, error) {
 	if s.publicKeyOverride != "" {
 		return s.publicKeyOverride, nil
 	}
-
-	var buf bytes.Buffer
-	w, err := armor.Encode(&buf, openpgp.PublicKeyType, nil)
-	if err != nil {
-		return "", fmt.Errorf("failed to create armor writer: %w", err)
-	}
-
-	if err := s.entity.Serialize(w); err != nil {
-		return "", fmt.Errorf("failed to serialize public key: %w", err)
-	}
-
-	if err := w.Close(); err != nil {
-		return "", fmt.Errorf("failed to close armor writer: %w", err)
-	}
-
-	return buf.String(), nil
+	return armorPublicKey(s.entity)
 }
 
 // Fingerprint returns the uppercase 40-hex-char fingerprint grouped in 4-character blocks.
@@ -153,39 +158,18 @@ func FormatFingerprint(hexStr string) string {
 
 // ExtractPublicKey extracts the armored public key from an armored private or public key string.
 func ExtractPublicKey(armoredKey string) (string, error) {
-	keyring, err := openpgp.ReadArmoredKeyRing(strings.NewReader(armoredKey))
-	if err != nil {
-		return "", fmt.Errorf("failed to read armored key: %w", err)
-	}
-	if len(keyring) == 0 {
-		return "", fmt.Errorf("no keys found in armored key")
-	}
-
-	var buf bytes.Buffer
-	w, err := armor.Encode(&buf, openpgp.PublicKeyType, nil)
+	entity, err := readFirstEntity(armoredKey)
 	if err != nil {
 		return "", err
 	}
-	if err := keyring[0].Serialize(w); err != nil {
-		return "", err
-	}
-	if err := w.Close(); err != nil {
-		return "", err
-	}
-
-	return buf.String(), nil
+	return armorPublicKey(entity)
 }
 
 // GetKeyFingerprint extracts the formatted fingerprint from an armored private or public key.
 func GetKeyFingerprint(armoredKey string) (string, error) {
-	keyring, err := openpgp.ReadArmoredKeyRing(strings.NewReader(armoredKey))
+	entity, err := readFirstEntity(armoredKey)
 	if err != nil {
-		return "", fmt.Errorf("failed to read armored key: %w", err)
+		return "", err
 	}
-	if len(keyring) == 0 {
-		return "", fmt.Errorf("no keys found in armored key")
-	}
-
-	raw := fmt.Sprintf("%X", keyring[0].PrimaryKey.Fingerprint)
-	return FormatFingerprint(raw), nil
+	return FormatFingerprint(fmt.Sprintf("%X", entity.PrimaryKey.Fingerprint)), nil
 }

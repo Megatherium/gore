@@ -77,20 +77,17 @@ type rpmSnapshot struct {
 	Hashes         rpmGen.RepomdHashes
 }
 
-func (s *Service) handleRepomd(ctx context.Context, w http.ResponseWriter, r *http.Request, rInfo route.RouteInfo) error {
+func (s *Service) handleRepomd(ctx context.Context, w http.ResponseWriter, rInfo route.RouteInfo) error {
 	snap, err := s.getOrBuildRpmSnapshot(ctx, rInfo)
 	if err != nil {
 		return err
 	}
 
-	w.Header().Set("Content-Type", "application/xml")
-	w.Header().Set("Cache-Control", "public, max-age=300")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(snap.Repomd))
+	writeResponse(w, "application/xml", "public, max-age=300", []byte(snap.Repomd))
 	return nil
 }
 
-func (s *Service) handleRepomdAsc(ctx context.Context, w http.ResponseWriter, r *http.Request, rInfo route.RouteInfo) error {
+func (s *Service) handleRepomdAsc(ctx context.Context, w http.ResponseWriter, rInfo route.RouteInfo) error {
 	if s.signer == nil {
 		http.Error(w, "GPG signing not configured", http.StatusNotFound)
 		return nil
@@ -106,33 +103,28 @@ func (s *Service) handleRepomdAsc(ctx context.Context, w http.ResponseWriter, r 
 		return nil
 	}
 
-	w.Header().Set("Content-Type", "application/pgp-signature")
-	w.Header().Set("Cache-Control", "public, max-age=300")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(*snap.Signature))
+	writeResponse(w, "application/pgp-signature", "public, max-age=300", []byte(*snap.Signature))
 	return nil
 }
 
-func (s *Service) handleRpmXml(ctx context.Context, w http.ResponseWriter, r *http.Request, rInfo route.RouteInfo, xmlType string, compressed bool) error {
-	owner, repo, variant, hash := rInfo.Owner, rInfo.Repo, rInfo.ReleaseVariant, rInfo.Hash
+func (s *Service) handleRpmXml(ctx context.Context, w http.ResponseWriter, rInfo route.RouteInfo, xmlType string, compressed bool) error {
+	hash := rInfo.Hash
 
 	if !compressed {
 		snap, err := s.getOrBuildRpmSnapshot(ctx, rInfo)
 		if err != nil {
 			return err
 		}
-		if hash != "" {
-			if openSha := findRepomdOpenChecksum(snap.Repomd, xmlType); openSha != hash {
-				http.Error(w, fmt.Sprintf("Metadata file not found: %s", hash), http.StatusNotFound)
-				return nil
-			}
+		if hash != "" && findRepomdOpenChecksum(snap.Repomd, xmlType) != hash {
+			http.Error(w, fmt.Sprintf("Metadata file not found: %s", hash), http.StatusNotFound)
+			return nil
 		}
 		gzHash := findRepomdLocationHash(snap.Repomd, xmlType, true)
 		if gzHash == "" {
 			http.Error(w, "Metadata file not found", http.StatusNotFound)
 			return nil
 		}
-		gzBytes, found, err := s.getRpmGzBlob(ctx, rInfo, gzHash)
+		blob, found, err := s.getRpmGzBlob(ctx, rInfo, gzHash)
 		if err != nil {
 			return err
 		}
@@ -140,7 +132,7 @@ func (s *Service) handleRpmXml(ctx context.Context, w http.ResponseWriter, r *ht
 			http.Error(w, fmt.Sprintf("Metadata file not found: %s", gzHash), http.StatusNotFound)
 			return nil
 		}
-		xmlBytes, err := xutil.GzipDecompress(gzBytes)
+		xmlBytes, err := xutil.GzipDecompress(blob.Body)
 		if err != nil {
 			return fmt.Errorf("failed to decompress %s metadata: %w", xmlType, err)
 		}
@@ -148,10 +140,7 @@ func (s *Service) handleRpmXml(ctx context.Context, w http.ResponseWriter, r *ht
 			http.Error(w, fmt.Sprintf("Metadata file not found: %s", hash), http.StatusNotFound)
 			return nil
 		}
-		w.Header().Set("Content-Type", "application/xml")
-		w.Header().Set("Cache-Control", "public, max-age=86400")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(xmlBytes)
+		writeResponse(w, "application/xml", "public, max-age=86400", xmlBytes)
 		return nil
 	}
 
@@ -170,50 +159,33 @@ func (s *Service) handleRpmXml(ctx context.Context, w http.ResponseWriter, r *ht
 		}
 	}
 
-	// Content-addressed blob lookup
-	cached, found, err := s.store.Get(ctx, store.RpmBlobKey(variant, owner, repo, hash))
-	if err == nil && found {
-		w.Header().Set("Content-Type", cached.ContentType)
-		w.Header().Set("Cache-Control", "public, max-age=86400")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(cached.Body)
-		return nil
-	}
-
-	// Blob expired from cache: rebuild snapshot and serve if hash matches current
-	built, err := s.buildAndCacheRpmSnapshot(ctx, rInfo, nil)
+	blob, found, err := s.getRpmGzBlob(ctx, rInfo, hash)
 	if err != nil {
 		return err
 	}
-	if built != nil {
-		if blob, ok := built.Blobs[hash]; ok {
-			w.Header().Set("Content-Type", blob.ContentType)
-			w.Header().Set("Cache-Control", "public, max-age=86400")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(blob.Body)
-			return nil
-		}
+	if !found {
+		http.Error(w, fmt.Sprintf("Metadata file not found: %s", hash), http.StatusNotFound)
+		return nil
 	}
-
-	http.Error(w, fmt.Sprintf("Metadata file not found: %s", hash), http.StatusNotFound)
+	writeResponse(w, blob.ContentType, "public, max-age=86400", blob.Body)
 	return nil
 }
 
-func (s *Service) getRpmGzBlob(ctx context.Context, rInfo route.RouteInfo, gzHash string) ([]byte, bool, error) {
+func (s *Service) getRpmGzBlob(ctx context.Context, rInfo route.RouteInfo, gzHash string) (store.Entry, bool, error) {
 	owner, repo, variant := rInfo.Owner, rInfo.Repo, rInfo.ReleaseVariant
 	if cached, found, err := s.store.Get(ctx, store.RpmBlobKey(variant, owner, repo, gzHash)); err == nil && found {
-		return cached.Body, true, nil
+		return cached, true, nil
 	}
 	built, err := s.buildAndCacheRpmSnapshot(ctx, rInfo, nil)
 	if err != nil {
-		return nil, false, err
+		return store.Entry{}, false, err
 	}
 	if built != nil {
 		if blob, ok := built.Blobs[gzHash]; ok {
-			return blob.Body, true, nil
+			return blob, true, nil
 		}
 	}
-	return nil, false, nil
+	return store.Entry{}, false, nil
 }
 
 // buildAndCacheRpmSnapshot builds and caches an RPM snapshot under the shared
@@ -231,15 +203,6 @@ func (s *Service) buildAndCacheRpmSnapshot(reqCtx context.Context, rInfo route.R
 		if buildErr != nil {
 			return nil, buildErr
 		}
-		if built == nil {
-			// No releases: build and cache an empty snapshot so that the
-			// locations advertised in its repomd.xml resolve to real blobs.
-			built, buildErr = s.buildEmptyRpmSnapshot()
-			if buildErr != nil {
-				return nil, buildErr
-			}
-		}
-
 		if err := s.cacheRpmSnapshot(ctx, rInfo, built); err != nil {
 			return nil, err
 		}
@@ -279,58 +242,6 @@ func (s *Service) getOrBuildRpmSnapshot(ctx context.Context, rInfo route.RouteIn
 	}, nil
 }
 
-// buildEmptyRpmSnapshot creates a snapshot with empty metadata for repositories
-// that have no releases yet.
-func (s *Service) buildEmptyRpmSnapshot() (*rpmSnapshot, error) {
-	primaryXml := rpmGen.GeneratePrimaryXml(nil)
-	filelistsXml := rpmGen.GenerateFilelistsXml(nil)
-	otherXml := rpmGen.GenerateOtherXml(nil)
-
-	primaryGz, err := xutil.GzipCompress([]byte(primaryXml))
-	if err != nil {
-		return nil, err
-	}
-	filelistsGz, err := xutil.GzipCompress([]byte(filelistsXml))
-	if err != nil {
-		return nil, err
-	}
-	otherGz, err := xutil.GzipCompress([]byte(otherXml))
-	if err != nil {
-		return nil, err
-	}
-
-	repomdResult, err := rpmGen.BuildRepomd(rpmGen.RepomdFileInfo{
-		Primary:   rpmGen.RepomdFileSection{XML: primaryXml, GZ: primaryGz},
-		Filelists: rpmGen.RepomdFileSection{XML: filelistsXml, GZ: filelistsGz},
-		Other:     rpmGen.RepomdFileSection{XML: otherXml, GZ: otherGz},
-		Timestamp: time.Now().Unix(),
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	var sig *string
-	if s.signer != nil {
-		sigStr, err := s.signer.SignDetachedBinary([]byte(repomdResult.XML))
-		if err != nil {
-			return nil, fmt.Errorf("failed to sign empty repomd.xml: %w", err)
-		}
-		sig = &sigStr
-	}
-
-	return &rpmSnapshot{
-		RepomdXml:      repomdResult.XML,
-		Signature:      sig,
-		ReleaseIdsHash: store.ComputeReleaseIdsHash(nil),
-		Blobs: map[string]store.Entry{
-			repomdResult.Hashes.Primary.GZ:   {Body: primaryGz, ContentType: "application/gzip"},
-			repomdResult.Hashes.Filelists.GZ: {Body: filelistsGz, ContentType: "application/gzip"},
-			repomdResult.Hashes.Other.GZ:     {Body: otherGz, ContentType: "application/gzip"},
-		},
-		Hashes: repomdResult.Hashes,
-	}, nil
-}
-
 func (s *Service) buildRpmSnapshot(ctx context.Context, rInfo route.RouteInfo) (*rpmSnapshot, error) {
 	owner, repo, variant := rInfo.Owner, rInfo.Repo, rInfo.ReleaseVariant
 	includePrerelease := variant == "prerelease"
@@ -343,19 +254,13 @@ func (s *Service) buildRpmSnapshot(ctx context.Context, rInfo route.RouteInfo) (
 }
 
 func (s *Service) buildRpmSnapshotFromReleases(ctx context.Context, rInfo route.RouteInfo, releases []github.GitHubRelease) (*rpmSnapshot, error) {
-	owner, repo := rInfo.Owner, rInfo.Repo
-	if len(releases) == 0 {
-		return nil, nil
-	}
-
-	var allAssets []github.GitHubAsset
-	for _, rel := range releases {
-		allAssets = append(allAssets, rel.Assets...)
-	}
-
-	packages, err := s.buildRpmPackages(ctx, owner, repo, allAssets)
-	if err != nil {
-		return nil, err
+	var packages []rpmParser.RpmPackageEntry
+	if len(releases) > 0 {
+		var err error
+		packages, err = s.buildRpmPackages(ctx, rInfo.Owner, rInfo.Repo, collectReleaseAssets(releases))
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	primaryXml := rpmGen.GeneratePrimaryXml(packages)
@@ -375,21 +280,11 @@ func (s *Service) buildRpmSnapshotFromReleases(ctx context.Context, rInfo route.
 		return nil, fmt.Errorf("failed to compress other.xml: %w", err)
 	}
 
-	timestamp := time.Now().Unix()
-	for _, rel := range releases {
-		if rel.PublishedAt != nil {
-			if t, err := time.Parse(time.RFC3339, *rel.PublishedAt); err == nil {
-				timestamp = t.Unix()
-				break
-			}
-		}
-	}
-
 	repomdResult, err := rpmGen.BuildRepomd(rpmGen.RepomdFileInfo{
 		Primary:   rpmGen.RepomdFileSection{XML: primaryXml, GZ: primaryGz},
 		Filelists: rpmGen.RepomdFileSection{XML: filelistsXml, GZ: filelistsGz},
 		Other:     rpmGen.RepomdFileSection{XML: otherXml, GZ: otherGz},
-		Timestamp: timestamp,
+		Timestamp: mostRecentPublishedAt(releases).Unix(),
 	})
 	if err != nil {
 		return nil, err
@@ -414,27 +309,10 @@ func (s *Service) buildRpmSnapshotFromReleases(ctx context.Context, rInfo route.
 		repomdResult.Hashes.Other.GZ:     {Body: otherGz, ContentType: "application/gzip"},
 	}
 
-	var minimalReleases []store.GitHubReleaseMinimal
-	for _, r := range releases {
-		var minAssets []store.GitHubAssetMinimal
-		for _, a := range r.Assets {
-			minAssets = append(minAssets, store.GitHubAssetMinimal{
-				Name:   a.Name,
-				Size:   a.Size,
-				Digest: a.Digest,
-			})
-		}
-		minimalReleases = append(minimalReleases, store.GitHubReleaseMinimal{
-			ID:     r.ID,
-			Assets: minAssets,
-		})
-	}
-	releaseHash := store.ComputeReleaseIdsHash(minimalReleases)
-
 	return &rpmSnapshot{
 		RepomdXml:      repomdResult.XML,
 		Signature:      sig,
-		ReleaseIdsHash: releaseHash,
+		ReleaseIdsHash: computeReleaseIdsHash(releases),
 		Blobs:          blobs,
 		Hashes:         repomdResult.Hashes,
 	}, nil
@@ -445,8 +323,7 @@ func (s *Service) cacheRpmSnapshot(ctx context.Context, rInfo route.RouteInfo, s
 
 	// Write blobs FIRST
 	for sha, blob := range snap.Blobs {
-		blob.ExpiresAt = time.Now().Add(s.cacheTTL)
-		_ = s.store.Put(ctx, store.RpmBlobKey(variant, owner, repo, sha), blob)
+		s.putCache(ctx, store.RpmBlobKey(variant, owner, repo, sha), blob.ContentType, blob.Body, s.cacheTTL)
 	}
 
 	cachedSnap := store.CachedRpmSnapshot{
@@ -456,16 +333,8 @@ func (s *Service) cacheRpmSnapshot(ctx context.Context, rInfo route.RouteInfo, s
 	}
 	snapBytes, _ := json.Marshal(cachedSnap)
 
-	_ = s.store.Put(ctx, store.RpmSnapshotKey(variant, owner, repo), store.Entry{
-		Body:        snapBytes,
-		ContentType: "application/json",
-		ExpiresAt:   time.Now().Add(s.cacheTTL),
-	})
-	_ = s.store.Put(ctx, store.ReleaseIdsHashKey(variant, owner, repo), store.Entry{
-		Body:        []byte(snap.ReleaseIdsHash),
-		ContentType: "text/plain",
-		ExpiresAt:   time.Now().Add(5 * time.Minute),
-	})
+	s.putCache(ctx, store.RpmSnapshotKey(variant, owner, repo), "application/json", snapBytes, s.cacheTTL)
+	s.putCache(ctx, store.ReleaseIdsHashKey(variant, owner, repo), "text/plain", []byte(snap.ReleaseIdsHash), 5*time.Minute)
 
 	return nil
 }
@@ -505,11 +374,7 @@ func (s *Service) buildRpmPackages(ctx context.Context, owner, repo string, asse
 			}
 			if entry != nil {
 				entryBytes, _ := json.Marshal(entry)
-				_ = s.store.Put(ctx, cacheKey, store.Entry{
-					Body:        entryBytes,
-					ContentType: "application/json",
-					ExpiresAt:   time.Now().Add(s.entryTTL()),
-				})
+				s.putCache(ctx, cacheKey, "application/json", entryBytes, s.entryTTL())
 				results[idx] = entry
 			}
 		}(i, asset)
@@ -707,12 +572,9 @@ func (s *Service) fetchRpmTail(ctx context.Context, originalURL, resolvedURL str
 	}
 
 	if redirected {
-		data, fullBody, err := doTail(resolvedURL, true)
-		if err == nil {
+		if data, fullBody, err := doTail(resolvedURL, true); err == nil {
 			return data, fullBody, nil
 		}
-		// Fall back to the original asset URL with GitHub auth headers.
-		return doTail(originalURL, false)
 	}
 	return doTail(originalURL, false)
 }
@@ -748,36 +610,13 @@ func (s *Service) triggerRpmRefresh(rInfo route.RouteInfo, cachedReleaseIdsHash 
 		if len(releases) == 0 {
 			// Keep serving the (possibly empty) cached snapshot; renew the gate so
 			// empty repositories do not hammer the GitHub API on every request.
-			_ = s.store.Put(ctx, store.ReleaseIdsHashKey(variant, owner, repo), store.Entry{
-				Body:        []byte(cachedReleaseIdsHash),
-				ContentType: "text/plain",
-				ExpiresAt:   time.Now().Add(5 * time.Minute),
-			})
+			s.putCache(ctx, store.ReleaseIdsHashKey(variant, owner, repo), "text/plain", []byte(cachedReleaseIdsHash), 5*time.Minute)
 			return nil, nil
 		}
 
-		var minimalReleases []store.GitHubReleaseMinimal
-		for _, r := range releases {
-			var minAssets []store.GitHubAssetMinimal
-			for _, a := range r.Assets {
-				minAssets = append(minAssets, store.GitHubAssetMinimal{
-					Name:   a.Name,
-					Size:   a.Size,
-					Digest: a.Digest,
-				})
-			}
-			minimalReleases = append(minimalReleases, store.GitHubReleaseMinimal{
-				ID:     r.ID,
-				Assets: minAssets,
-			})
-		}
-		currentHash := store.ComputeReleaseIdsHash(minimalReleases)
+		currentHash := computeReleaseIdsHash(releases)
 		if currentHash == cachedReleaseIdsHash {
-			_ = s.store.Put(ctx, store.ReleaseIdsHashKey(variant, owner, repo), store.Entry{
-				Body:        []byte(currentHash),
-				ContentType: "text/plain",
-				ExpiresAt:   time.Now().Add(5 * time.Minute),
-			})
+			s.putCache(ctx, store.ReleaseIdsHashKey(variant, owner, repo), "text/plain", []byte(currentHash), 5*time.Minute)
 			return nil, nil
 		}
 

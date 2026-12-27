@@ -133,9 +133,9 @@ func (c *Client) fetchReleasesPage(ctx context.Context, owner, repo string, page
 	if err != nil {
 		return nil, 0, err
 	}
+	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
 		if resp.StatusCode == http.StatusNotFound {
 			return nil, 0, fmt.Errorf("repository %s/%s not found or has no releases", owner, repo)
 		}
@@ -149,10 +149,8 @@ func (c *Client) fetchReleasesPage(ctx context.Context, owner, repo string, page
 
 	var pageReleases []GitHubRelease
 	if err := json.NewDecoder(resp.Body).Decode(&pageReleases); err != nil {
-		resp.Body.Close()
 		return nil, 0, fmt.Errorf("failed to decode GitHub releases JSON: %w", err)
 	}
-	resp.Body.Close()
 
 	return pageReleases, lastPage, nil
 }
@@ -183,11 +181,20 @@ func (c *Client) GetAllReleases(ctx context.Context, owner, repo string, include
 		return nil, err
 	}
 
-	allReleases := filterReleases(page1, includePrerelease)
-	if c.maxReleases > 0 && len(allReleases) >= c.maxReleases {
-		return allReleases[:c.maxReleases], nil
+	var allReleases []GitHubRelease
+	appendPage := func(pageReleases []GitHubRelease) bool {
+		if len(pageReleases) == 0 {
+			return true
+		}
+		allReleases = append(allReleases, filterReleases(pageReleases, includePrerelease)...)
+		if c.maxReleases > 0 && len(allReleases) >= c.maxReleases {
+			allReleases = allReleases[:c.maxReleases]
+			return true
+		}
+		return len(pageReleases) < 100
 	}
-	if len(page1) < 100 {
+
+	if appendPage(page1) {
 		return allReleases, nil
 	}
 
@@ -232,15 +239,7 @@ func (c *Client) GetAllReleases(ctx context.Context, owner, repo string, include
 			}
 
 			for i := 0; i < count; i++ {
-				pageReleases := results[i]
-				if len(pageReleases) == 0 {
-					return allReleases, nil
-				}
-				allReleases = append(allReleases, filterReleases(pageReleases, includePrerelease)...)
-				if c.maxReleases > 0 && len(allReleases) >= c.maxReleases {
-					return allReleases[:c.maxReleases], nil
-				}
-				if len(pageReleases) < 100 {
+				if appendPage(results[i]) {
 					return allReleases, nil
 				}
 			}
@@ -255,14 +254,7 @@ func (c *Client) GetAllReleases(ctx context.Context, owner, repo string, include
 		if err != nil {
 			return nil, err
 		}
-		if len(pageReleases) == 0 {
-			break
-		}
-		allReleases = append(allReleases, filterReleases(pageReleases, includePrerelease)...)
-		if c.maxReleases > 0 && len(allReleases) >= c.maxReleases {
-			return allReleases[:c.maxReleases], nil
-		}
-		if len(pageReleases) < 100 {
+		if appendPage(pageReleases) {
 			break
 		}
 	}
@@ -270,27 +262,30 @@ func (c *Client) GetAllReleases(ctx context.Context, owner, repo string, include
 	return allReleases, nil
 }
 
-// GetLatestRelease fetches the latest release for a repository.
-func (c *Client) GetLatestRelease(ctx context.Context, owner, repo string) (*GitHubRelease, error) {
-	reqURL := fmt.Sprintf("%s/repos/%s/%s/releases/latest", c.baseURL, owner, repo)
+func (c *Client) getJSON(ctx context.Context, reqURL, errPrefix string, dst any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	req.Header = c.Headers("json")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitHub API error: %s", resp.Status)
+		return fmt.Errorf("%s: %s", errPrefix, resp.Status)
 	}
+	return json.NewDecoder(resp.Body).Decode(dst)
+}
 
+// GetLatestRelease fetches the latest release for a repository.
+func (c *Client) GetLatestRelease(ctx context.Context, owner, repo string) (*GitHubRelease, error) {
+	reqURL := fmt.Sprintf("%s/repos/%s/%s/releases/latest", c.baseURL, owner, repo)
 	var rel GitHubRelease
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
+	if err := c.getJSON(ctx, reqURL, "GitHub API error", &rel); err != nil {
 		return nil, err
 	}
 	return &rel, nil
@@ -299,49 +294,31 @@ func (c *Client) GetLatestRelease(ctx context.Context, owner, repo string) (*Git
 // SearchRepositories proxies GitHub repository search API.
 func (c *Client) SearchRepositories(ctx context.Context, query string) ([]RepoSearchResultItem, error) {
 	reqURL := fmt.Sprintf("%s/search/repositories?q=%s+in:name&per_page=8&sort=stars", c.baseURL, url.QueryEscape(query))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header = c.Headers("json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitHub search API error: %s", resp.Status)
-	}
-
 	var res repoSearchResponse
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := c.getJSON(ctx, reqURL, "GitHub search API error", &res); err != nil {
 		return nil, err
 	}
 	return res.Items, nil
 }
 
-// FilterDebAssets filters for .deb assets with a valid SHA-256 digest.
-func FilterDebAssets(assets []GitHubAsset) []GitHubAsset {
+func filterAssetsByExt(assets []GitHubAsset, ext string) []GitHubAsset {
 	var result []GitHubAsset
 	for _, a := range assets {
-		if strings.HasSuffix(a.Name, ".deb") && strings.HasPrefix(a.Digest, "sha256:") {
+		if strings.HasSuffix(a.Name, ext) && strings.HasPrefix(a.Digest, "sha256:") {
 			result = append(result, a)
 		}
 	}
 	return result
 }
 
+// FilterDebAssets filters for .deb assets with a valid SHA-256 digest.
+func FilterDebAssets(assets []GitHubAsset) []GitHubAsset {
+	return filterAssetsByExt(assets, ".deb")
+}
+
 // FilterRpmAssets filters for .rpm assets with a valid SHA-256 digest.
 func FilterRpmAssets(assets []GitHubAsset) []GitHubAsset {
-	var result []GitHubAsset
-	for _, a := range assets {
-		if strings.HasSuffix(a.Name, ".rpm") && strings.HasPrefix(a.Digest, "sha256:") {
-			result = append(result, a)
-		}
-	}
-	return result
+	return filterAssetsByExt(assets, ".rpm")
 }
 
 // FilterByArchitecture filters deb assets by architecture matching.

@@ -50,32 +50,13 @@ func (s *Service) handleBinaryRedirect(ctx context.Context, w http.ResponseWrite
 		return nil
 	}
 
-	var minimalReleases []store.GitHubReleaseMinimal
-	for _, rel := range releases {
-		var minAssets []store.GitHubAssetMinimal
-		for _, a := range rel.Assets {
-			minAssets = append(minAssets, store.GitHubAssetMinimal{
-				Name:   a.Name,
-				Size:   a.Size,
-				Digest: a.Digest,
-			})
-		}
-		minimalReleases = append(minimalReleases, store.GitHubReleaseMinimal{
-			ID:     rel.ID,
-			Assets: minAssets,
-		})
-	}
-	releaseHash := store.ComputeReleaseIdsHash(minimalReleases)
+	releaseHash := computeReleaseIdsHash(releases)
 
 	for _, rel := range releases {
 		for _, asset := range rel.Assets {
 			if asset.Name == filename {
 				urlKey := store.AssetURLKey(variant, owner, repo, releaseHash, filename)
-				_ = s.store.Put(ctx, urlKey, store.Entry{
-					Body:        []byte(asset.BrowserDownloadURL),
-					ContentType: "text/plain",
-					ExpiresAt:   time.Now().Add(s.cacheTTL),
-				})
+				s.putCache(ctx, urlKey, "text/plain", []byte(asset.BrowserDownloadURL), s.cacheTTL)
 				return s.serveAsset(ctx, w, r, asset.BrowserDownloadURL)
 			}
 		}
@@ -99,11 +80,7 @@ func (s *Service) isPubliclyAccessible(ctx context.Context, downloadURL string) 
 	if accessible {
 		marker = "1"
 	}
-	_ = s.store.Put(ctx, cacheKey, store.Entry{
-		Body:        []byte(marker),
-		ContentType: "text/plain",
-		ExpiresAt:   time.Now().Add(1 * time.Hour),
-	})
+	s.putCache(ctx, cacheKey, "text/plain", []byte(marker), 1*time.Hour)
 
 	return accessible
 }
